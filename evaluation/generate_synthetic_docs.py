@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import json
 import random
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,7 +21,7 @@ import numpy as np
 from faker import Faker
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from server.pii_detector import cnp_control_digit
+from server.synthetic_data import ascii_fold, make_cnp, make_iban  # noqa: F401  (re-exported)
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "synthetic_data"
@@ -35,11 +34,6 @@ COUNTIES = [("Suceava", "SV", 33), ("Iasi", "IS", 22), ("Cluj", "CJ", 12), ("Bra
             ("Bacau", "BC", 4), ("Timis", "TM", 35)]
 STREETS = ["Lalelelor", "Florilor", "Mihai Eminescu", "Stefan cel Mare", "Unirii", "Zorilor", "Teilor",
            "Castanilor", "Primaverii", "Independentei"]
-BANKS = ["BTRL", "RNCB", "BRDE", "INGB", "RZBR", "CECE"]
-
-
-def ascii_fold(s: str) -> str:
-    return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
 
 
 @dataclass
@@ -71,20 +65,6 @@ class Person:
     @property
     def address_l2(self) -> str:
         return f"Mun. {self.city}, jud. {self.county}"
-
-
-def make_cnp(rng: random.Random, sex: str, year: int, month: int, day: int, county_no: int) -> str:
-    s = {"M": "1", "F": "2"}[sex] if year < 2000 else {"M": "5", "F": "6"}[sex]
-    first12 = f"{s}{year % 100:02d}{month:02d}{day:02d}{county_no:02d}{rng.randint(1, 999):03d}"
-    return first12 + cnp_control_digit(first12)
-
-
-def make_iban(rng: random.Random) -> str:
-    bban = rng.choice(BANKS) + "".join(rng.choice("0123456789") for _ in range(16))
-    rearranged = bban + "RO00"
-    digits = "".join(str(int(ch, 36)) for ch in rearranged)
-    check = 98 - int(digits) % 97
-    return f"RO{check:02d}{bban}"
 
 
 def make_people(rng: random.Random, fake: Faker) -> list[Person]:

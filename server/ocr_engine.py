@@ -14,7 +14,7 @@ import numpy as np
 import pytesseract
 
 from server import config
-from server.image_preprocessing import load_bgr, preprocess, save_png
+from server.image_preprocessing import load_bgr, osd_angle, preprocess, rotate_quarter, save_png
 from server.pdf_reader import render_pdf_pages
 from server.vault import Page, Word
 
@@ -31,6 +31,7 @@ class OcrResult:
     pages: list[Page]
     words: list[Word]
     avg_confidence: float
+    orientation: int = 0          # clockwise quarter-turn applied to page 1 (stored rotation + auto-orient)
 
 
 def _tesseract_words(img: np.ndarray, page_no: int, scale: float, langs: str, psm: int) -> list[Word]:
@@ -128,8 +129,39 @@ def merge_passes(first: list[Word], second: list[Word]) -> list[Word]:
     return result
 
 
-def ocr_file(file_path: str, doc_id: str, work_dir: Path | None = None) -> OcrResult:
-    """OCR an image or PDF. Saves deskewed page images to ``work_dir`` for later redaction."""
+AUTO_ORIENT_MIN_WORDS = 15
+AUTO_ORIENT_BELOW_CONF = 80.0     # upright clean pages read at 85-95; sideways pages read as junk at 55-70
+AUTO_ORIENT_MIN_CONF = 1.5
+
+
+AUTO_ORIENT_TRUST_CONF = 5.0     # OSD this sure is right on every sample seen (upright pages report 0 at 9-29)
+
+
+def _score(words: list[Word]) -> int:
+    """Confidently read words: sideways text OCRs as many short junk tokens, so a plain count misleads."""
+    return sum(1 for w in words if w.conf >= 85 and len(w.text) >= 3)
+
+
+def ocr_oriented(bgr: np.ndarray, page_no: int = 1, rotation: int = 0,
+                 auto_orient: bool = True) -> tuple[np.ndarray, list[Word], int]:
+    """OCR after the stored quarter-turn ``rotation``; when the text reads badly (sideways / upside-down upload)
+    Tesseract OSD proposes a further quarter-turn, kept only if it reads better. Returns (base, words, angle)."""
+    img = rotate_quarter(bgr, rotation)
+    base, words = ocr_image(img, page_no=page_no)
+    angle = rotation % 360
+    if auto_orient and (_avg(words) < AUTO_ORIENT_BELOW_CONF or len(words) < AUTO_ORIENT_MIN_WORDS):
+        extra, conf = osd_angle(img)
+        if extra and conf >= AUTO_ORIENT_MIN_CONF:
+            base2, words2 = ocr_image(rotate_quarter(img, extra), page_no=page_no)
+            if conf >= AUTO_ORIENT_TRUST_CONF or _score(words2) > _score(words):
+                base, words, angle = base2, words2, (angle + extra) % 360
+    return base, words, angle
+
+
+def ocr_file(file_path: str, doc_id: str, work_dir: Path | None = None, rotation: int = 0,
+             auto_orient: bool = True) -> OcrResult:
+    """OCR an image or PDF. Saves deskewed page images to ``work_dir`` for later redaction. ``rotation``
+    (clockwise 0/90/180/270) is applied to every page first; ``auto_orient`` lets OSD fix sideways pages."""
     work_dir = Path(work_dir or config.WORK_DIR)
     work_dir.mkdir(parents=True, exist_ok=True)
     if not os.path.isfile(file_path):
@@ -145,11 +177,13 @@ def ocr_file(file_path: str, doc_id: str, work_dir: Path | None = None) -> OcrRe
 
     pages: list[Page] = []
     words: list[Word] = []
+    orientation = None
     for page_no, src in enumerate(sources, start=1):
-        base, page_words = ocr_image(load_bgr(src), page_no=page_no)
+        base, page_words, angle = ocr_oriented(load_bgr(src), page_no, rotation, auto_orient)
+        orientation = angle if orientation is None else orientation
         base_path = str(work_dir / f"{doc_id}_p{page_no}.png")
         save_png(base_path, base)
         h, w = base.shape[:2]
         pages.append(Page(number=page_no, base_image_path=base_path, width=w, height=h))
         words.extend(page_words)
-    return OcrResult(pages=pages, words=words, avg_confidence=round(_avg(words), 2))
+    return OcrResult(pages=pages, words=words, avg_confidence=round(_avg(words), 2), orientation=orientation or 0)

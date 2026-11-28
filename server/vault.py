@@ -69,6 +69,10 @@ class DetectionRecord:
     # {"salt": hex, "items": [[normalized_length, sha256hex], ...]}
     fingerprints: dict | None = None
     low_coverage: bool = False      # ID-like document with almost no text PII found -> needs human review
+    # value-free provenance per box (parallel to ``boxes``): {type, source, rule, confidence}
+    box_meta: list[dict] = field(default_factory=list)
+    policy_allowed: int = 0         # entities left visible by allow rules taught in words
+    link_hashes: dict = field(default_factory=dict)   # restored from a plan file: {type: [hmac hex]}
 
 
 @dataclass

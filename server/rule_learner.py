@@ -158,6 +158,198 @@ def learn_from_box(label_words: list[Word], box: tuple[int, int, int, int], valu
     return rule if validate(rule) else None
 
 
+# ----------------------------------------------------------------------------- policy rules (taught in words)
+# Types whose values are never allow-listed, whatever the instruction says (user decision: privacy first).
+PROTECTED_TYPES = {"CNP", "IBAN", "MRZ", "EMAIL", "PHONE", "PORTRAIT", "BIRTH_DATE"}
+ALLOWABLE_KINDS = {"ID_DATE": "dates", "PARTY": "company / party names", "CUSTOM": "custom codes"}
+POLICY_THRESHOLDS = {"face_score": (0.3, 0.9)}
+# label words that name an identity document / high-risk field: an allow rule mentioning them is refused
+PROTECTED_LABEL_WORDS = re.compile(r"\b(?:cnp|iban|mrz|passport|pasaport|buletin|identit\w*|identity|personal|"
+                                   r"e-?mail|phone|telefon|tel|mobil\w*|cont|account|card|permis|licen[cs]e|"
+                                   r"face|faces|fata|fete|portrait|photo|signature|semnatur\w*|birth|nastere\w*|"
+                                   r"names?|nume|prenume|surname|address|adresa|domiciliu)\b")
+CANON = {
+    **dict.fromkeys(("invoice", "invoices", "factura", "facturii", "facturi", "facturilor", "facture", "rechnung"),
+                    "invoice"),
+    **dict.fromkeys(("series", "serie", "seria", "seriile", "seriei"), "series"),
+    **dict.fromkeys(("number", "numbers", "nr", "no", "numar", "numarul", "numerele", "numere", "num", "numero",
+                     "nummer"), "no"),
+    **dict.fromkeys(("date", "dates", "data", "datele", "datum"), "date"),
+    **dict.fromkeys(("order", "orders", "comanda", "comenzii", "comenzi"), "order"),
+    **dict.fromkeys(("customer", "customers", "client", "clientului", "clienti", "clientii", "kunde"), "customer"),
+    **dict.fromkeys(("reference", "references", "referinta", "ref"), "ref"),
+    **dict.fromkeys(("company", "companies", "firma", "firme", "firmei", "furnizor", "seller", "supplier",
+                     "vendor", "societate", "societatea"), "company"),
+}
+GENERIC_TOKENS = {"no", "date"}
+FILLER = {"the", "a", "an", "all", "any", "every", "on", "in", "of", "for", "from", "this", "these", "those", "my",
+          "toate", "tot", "toti", "orice", "pe", "din", "de", "la", "si", "and", "or", "codes", "code", "coduri",
+          "codurile", "values", "valori", "valorile", "field", "fields", "campul", "campurile", "please", "te",
+          "rog", "it", "them", "le", "anymore", "more", "mai", "documents", "document", "documentele", "documentul",
+          "text", "textul", "its", "ale", "al", "lui", "cu", "with", "blurring", "blur", "visible", "vizibil",
+          "vizibile", "ul", "le"}
+
+
+@dataclass
+class PolicyRule:
+    id: str
+    type: str                # allow | deny | threshold
+    kind: str = ""           # allow: entity type (ID_DATE / PARTY / CUSTOM) ; threshold: name (face_score)
+    label: str = ""          # allow: canonical label tokens, e.g. "customer no"
+    match: str = ""          # deny: prefix | contains | suffix
+    text: str = ""           # deny: literal code fragment, e.g. "RO-INT-"
+    value: float = 0.0       # threshold value
+    hits: int = 1
+    created: float = 0.0
+
+    def public(self) -> dict:
+        if self.type == "allow":
+            what = self.label or ALLOWABLE_KINDS.get(self.kind, self.kind)
+            label, diff = what, f"+ allow  {what}"
+        elif self.type == "deny":
+            label, diff = f"{self.match} '{self.text}'", f"- deny   codes {self.match} '{self.text}'"
+        else:
+            label, diff = f"{self.kind} = {self.value:g}", f"~ set    {self.kind} = {self.value:g}"
+        return {"id": self.id, "type": self.type, "label": label, "relation": self.type,
+                "shape": self.kind or self.match, "hits": self.hits, "created": self.created, "diff": diff}
+
+    def regex(self) -> re.Pattern | None:
+        if self.type != "deny":
+            return None
+        lit = re.escape(self.text)
+        tail = r"[\w\-/.]*"
+        body = {"prefix": lit + tail, "suffix": tail + lit, "contains": tail + lit + tail}[self.match]
+        return re.compile(r"(?<![\w\-])" + body + r"(?![\w\-])", re.I)
+
+
+DENY_TEXT_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\-/._]{1,23}$")
+
+
+def canon_tokens(text: str) -> list[str]:
+    t = re.sub(r"[^\w\s']", " ", norm(text))
+    out = []
+    for w in t.split():
+        if w in FILLER or w.isdigit():
+            continue
+        c = CANON.get(w, w)
+        if c not in out:
+            out.append(c)
+    return out
+
+
+def validate_policy(rule: PolicyRule) -> bool:
+    if not re.fullmatch(r"r_[a-z]{8}", rule.id) or rule.type not in ("allow", "deny", "threshold"):
+        return False
+    blob = " ".join((rule.kind, rule.label, rule.match, rule.text))
+    if re.search(r"\d{5,}", blob) or "@" in blob or FORBIDDEN[2].search(rule.text) or FORBIDDEN[3].search(blob):
+        return False
+    if rule.type == "allow":
+        if rule.kind:
+            return rule.kind in ALLOWABLE_KINDS and not rule.label and not rule.text
+        toks = rule.label.split()
+        if not toks or len(toks) > 4 or not set(toks) - GENERIC_TOKENS or not LABEL_OK.match(rule.label):
+            return False
+        if PROTECTED_LABEL_WORDS.search(rule.label):
+            return False
+        names = _known_names()
+        return not any(w in names for w in toks if len(w) >= 3)
+    if rule.type == "deny":
+        if rule.match not in ("prefix", "contains", "suffix") or not DENY_TEXT_OK.match(rule.text):
+            return False
+        if not re.search(r"[A-Za-z]", rule.text) or re.search(r"\d{5,}", rule.text):
+            return False
+        return len(re.sub(r"[^A-Za-z0-9]", "", rule.text)) >= 2
+    lo_hi = POLICY_THRESHOLDS.get(rule.kind)
+    return bool(lo_hi) and lo_hi[0] <= rule.value <= lo_hi[1] and not rule.label and not rule.text
+
+
+class PolicyError(ValueError):
+    """Instruction understood but refused (e.g. allow-listing CNPs), or not understood. Value-free message."""
+
+
+_ALLOW_RX = re.compile(r"\b(?:stop|don'?t|do\s+not|never|nu\s+mai|nu)\b.*?\b(?:blur\w*|redact\w*|estomp\w*|"
+                       r"ascun\w*|mask\w*|hide|hiding)\b(?P<what>.*)$|"
+                       r"\b(?:whitelist|allow(?:list)?|permite|las[aă]\s+vizibil\w*|keep\s+visible|unblur)\b"
+                       r"(?P<what2>.*)$", re.I)
+_DENY_RX = re.compile(r"\b(?:always|mereu|[iî]ntotdeauna|also|si|și)\b.*?\b(?:blur\w*|redact\w*|estomp\w*|"
+                      r"ascun\w*|mask\w*|hide)\b|^\s*(?:blur\w*|redact\w*|estomp\w*|ascunde\w*)\b", re.I)
+_Q = "['\"`«„“]?"
+_T = r"(?P<t>[A-Za-z0-9][A-Za-z0-9\-/._]*)"
+_DENY_TARGET = [
+    ("prefix", re.compile(r"(?:start(?:ing|s)?\s+with|that\s+start\s+with|beginning\s+with|begin\s+with|"
+                          r"prefix(?:ed)?(?:\s+with|\s+by)?|care\s+[iî]ncep\s+cu|[iî]ncep\s+cu|cu\s+prefixul)\s+"
+                          + _Q + _T, re.I)),
+    ("suffix", re.compile(r"(?:end(?:ing|s)?\s+with|care\s+se\s+termin[aă]\s+cu|se\s+termin[aă]\s+cu)\s+" + _Q + _T,
+                          re.I)),
+    ("contains", re.compile(r"(?:contain(?:ing|s)?|care\s+con[tț]in|con[tț]in(?:and)?)\s+" + _Q + _T, re.I)),
+    ("contains", re.compile("['\"`«„“](?P<t>[A-Za-z0-9][A-Za-z0-9\\-/._]{1,23})['\"`»”]")),
+]
+_THRESH_RX = re.compile(r"\b(?:face|faces|fa[tț][aăe]|fe[tț]e|chip\w*|portrait\w*)\b.*?"
+                        r"(?P<v>\d{1,2}\s*%|[01]?[.,]\d+|\b[01]\b)", re.I)
+KIND_WORDS = {"date": "ID_DATE", "company": "PARTY"}
+PROTECTED_REFUSAL = ("identity numbers, CNP, IBAN, names, addresses, contact details, birth dates and faces are "
+                     "always redacted and cannot be allow-listed")
+
+
+def parse_instruction(text: str) -> PolicyRule:
+    """Deterministic RO/EN grammar: natural-language feedback -> ONE validated policy rule (not stored yet).
+    Raises PolicyError with a value-free reason when the instruction is unclear or refused."""
+    t = " ".join(str(text or "").split())[:300]
+    if not t:
+        raise PolicyError("empty instruction")
+    m = _THRESH_RX.search(t)
+    if m and re.search(r"threshold|prag|confiden|sensitiv|scor|score|nivel", t, re.I):
+        raw = m.group("v").replace(",", ".").replace(" ", "")
+        val = float(raw[:-1]) / 100 if raw.endswith("%") else float(raw)
+        rule = PolicyRule(_new_id(), "threshold", kind="face_score", value=round(val, 3), created=round(time.time()))
+        if not validate_policy(rule):
+            lo, hi = POLICY_THRESHOLDS["face_score"]
+            raise PolicyError(f"the face detection threshold must be between {lo} and {hi}")
+        return rule
+    m = _ALLOW_RX.search(t)
+    if m:
+        what = (m.group("what") if m.group("what") is not None else m.group("what2")) or ""
+        if PROTECTED_LABEL_WORDS.search(norm(what)):
+            raise PolicyError(PROTECTED_REFUSAL)
+        toks = canon_tokens(what)
+        if not toks:
+            raise PolicyError("say what should stay visible, e.g. 'stop blurring customer numbers'")
+        if set(toks) <= set(KIND_WORDS) | GENERIC_TOKENS and set(toks) & set(KIND_WORDS):
+            kind = KIND_WORDS[next(x for x in toks if x in KIND_WORDS)]
+            rule = PolicyRule(_new_id(), "allow", kind=kind, created=round(time.time()))
+        else:
+            rule = PolicyRule(_new_id(), "allow", label=" ".join(toks[:4]), created=round(time.time()))
+        if not validate_policy(rule):
+            raise PolicyError("this allow rule is refused by the privacy validator")
+        return rule
+    if _DENY_RX.search(t):
+        for match, rx in _DENY_TARGET:
+            m = rx.search(t)
+            if m:
+                frag = m.group("t").rstrip(".,;:")
+                rule = PolicyRule(_new_id(), "deny", match=match, text=frag, created=round(time.time()))
+                if not validate_policy(rule):
+                    raise PolicyError("the code fragment must be 2-24 letters / digits / - . / _ with at least "
+                                      "one letter and no run of 5+ digits")
+                return rule
+        raise PolicyError("say which codes to blur, e.g. 'always blur codes starting with RO-INT-'")
+    raise PolicyError("instruction not understood; try 'stop blurring <field>', 'always blur codes starting with "
+                      "<prefix>' or 'set the face detection threshold to 0.7'")
+
+
+def policy_rule_from_dict(d: dict) -> PolicyRule:
+    """Structured rule (UI 'whitelist this' button / explain_redaction suggestion) -> validated PolicyRule."""
+    rule = PolicyRule(_new_id(), str(d.get("type", "")), kind=str(d.get("kind", "") or ""),
+                      label=" ".join(canon_tokens(str(d.get("label", "") or ""))[:4]),
+                      match=str(d.get("match", "") or ""), text=str(d.get("text", "") or ""),
+                      value=float(d.get("value", 0) or 0), created=round(time.time()))
+    if rule.type == "allow" and rule.kind in PROTECTED_TYPES:
+        raise PolicyError(PROTECTED_REFUSAL)
+    if not validate_policy(rule):
+        raise PolicyError("rule rejected by the privacy validator")
+    return rule
+
+
 class RuleStore:
     """Thread-safe JSON store; patterns() is re-read when the file changes (other processes may learn too)."""
 
@@ -169,6 +361,7 @@ class RuleStore:
         self._mtime = None
         self._rules: list[LearnedRule] = []
         self._compiled: list[tuple[LearnedRule, re.Pattern]] = []
+        self._policy: list[PolicyRule] = []
 
     @classmethod
     def shared(cls) -> "RuleStore":
@@ -181,14 +374,25 @@ class RuleStore:
         try:
             mtime = self.path.stat().st_mtime
         except OSError:
-            self._rules, self._compiled, self._mtime = [], [], None
+            self._rules, self._compiled, self._policy, self._mtime = [], [], [], None
             return
         if mtime == self._mtime:
             return
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8")).get("rules", [])
-        except (OSError, ValueError):
-            raw = []
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            raw, raw_policy = data.get("rules", []), data.get("policy", [])
+        except (OSError, ValueError, AttributeError):
+            raw, raw_policy = [], []
+        policy = []
+        for r in raw_policy if isinstance(raw_policy, list) else []:
+            try:
+                pr = PolicyRule(**{k: r[k] for k in PolicyRule.__dataclass_fields__ if k in r})
+                ok = validate_policy(pr)
+            except (TypeError, KeyError, ValueError):
+                continue
+            if ok:                                   # tampered policy entries are dropped as well
+                policy.append(pr)
+        self._policy = policy
         rules = []
         for r in raw:
             try:
@@ -205,7 +409,8 @@ class RuleStore:
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"version": 1, "rules": [asdict(r) for r in self._rules]}, indent=1,
+        tmp.write_text(json.dumps({"version": 2, "rules": [asdict(r) for r in self._rules],
+                                   "policy": [asdict(r) for r in self._policy]}, indent=1,
                                   ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.path)
         self._mtime = None
@@ -237,12 +442,42 @@ class RuleStore:
             self._save()
             return rule
 
+    def policy(self) -> list[PolicyRule]:
+        with self._lock:
+            self._load()
+            return list(self._policy)
+
+    def add_policy(self, rule: PolicyRule) -> PolicyRule:
+        if not validate_policy(rule):
+            raise PolicyError("rule rejected by the privacy validator")
+        with self._lock:
+            self._load()
+            if rule.type == "threshold":             # one value per threshold: the newest wins
+                self._policy = [r for r in self._policy if not (r.type == "threshold" and r.kind == rule.kind)]
+                self._policy.append(rule)
+            else:
+                key = (rule.type, rule.kind, rule.label, rule.match, rule.text.lower())
+                same = next((r for r in self._policy if (r.type, r.kind, r.label, r.match, r.text.lower()) == key),
+                            None)
+                if same:
+                    same.hits += 1
+                    rule = same
+                else:
+                    self._policy.append(rule)
+            self._save()
+            return rule
+
+    def threshold(self, name: str, default: float) -> float:
+        r = next((r for r in self.policy() if r.type == "threshold" and r.kind == name), None)
+        return r.value if r else default
+
     def delete(self, rule_id: str) -> bool:
         with self._lock:
             self._load()
-            n = len(self._rules)
+            n = len(self._rules) + len(self._policy)
             self._rules = [r for r in self._rules if r.id != rule_id]
-            if len(self._rules) == n:
+            self._policy = [r for r in self._policy if r.id != rule_id]
+            if len(self._rules) + len(self._policy) == n:
                 return False
             self._save()
             return True
@@ -250,8 +485,8 @@ class RuleStore:
     def clear(self) -> int:
         with self._lock:
             self._load()
-            n = len(self._rules)
-            self._rules = []
+            n = len(self._rules) + len(self._policy)
+            self._rules, self._policy = [], []
             self._save()
             return n
 

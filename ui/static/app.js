@@ -7,10 +7,11 @@ const ACTIVE = ['QUEUED', 'SCANNING'];
 const FINISHED = ['BLURRED', 'REVIEW'];
 const STATUS_LABEL = {
   QUEUED: '[ QUEUED ]', SCANNING: '[ SCANNING... ]', BLURRED: '[ BLURRED ]', REVIEW: '[ REVIEW ]', ERROR: '[ ERROR ]',
-  FILLED: '[ FILLED ]', SOURCE: '[ SOURCE ]',
+  FILLED: '[ FILLED ]', SOURCE: '[ SOURCE ]', ENRICHED: '[ SYNTHETIC ]',
 };
 const isFilled = (d) => d.role === 'filled';
-const hasResult = (d) => FINISHED.includes(d.status) || d.status === 'FILLED';     // something to preview / download
+const isEnriched = (d) => d.role === 'enriched';
+const hasResult = (d) => FINISHED.includes(d.status) || d.status === 'FILLED' || d.status === 'ENRICHED';     // something to preview / download
 const statusLabel = (d) => (isFilled(d) && ACTIVE.includes(d.status) ? '[ FILLING... ]' : STATUS_LABEL[d.status] || esc(d.status));
 const STATUS_HINT = {
   QUEUED: 'Waiting for the redaction worker',
@@ -19,11 +20,13 @@ const STATUS_HINT = {
   REVIEW: 'Redacted, but the verification pass still found PII-like text — check the preview',
   FILLED: 'Form filled from the ID card — contains personal data (not included in the blurred .zip)',
   SOURCE: 'Stored as an auto-fill input — not scanned or redacted',
+  ENRICHED: 'Synthetic copy: detected values replaced with valid fake data (copilot smart masking)',
 };
 
 const DEFAULT_CALIB = { blur_level: 7, padding_px: 4, mode: 'blur' };
 const S = { user: null, view: null, folderId: null, docs: [], seen: new Set(), poll: null, uploading: 0, preview: null,
   calib: { ...DEFAULT_CALIB } };
+const CP = { open: false, busy: false, doc: null, sel: null, hl: null, llm: null };        // copilot state (in memory only)
 
 // ------------------------------------------------------------------ helpers
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -154,6 +157,7 @@ async function onLogin(e) {
 async function logout() {
   try { await api('/api/logout', { method: 'POST' }); } catch (_) { /* already logged out */ }
   S.user = null; localStorage.removeItem('pg_user');
+  toggleCopilot(false); $('#cpLog').innerHTML = '';             // the chat history ends with the session
   location.hash = '#/login';
 }
 
@@ -161,6 +165,7 @@ async function logout() {
 async function openHub() {
   showView('hub');
   loadRules();
+  if (CP.open) cpCtx();
   $('#whoami').textContent = `${S.user}@localhost`;
   typewrite($('#hubType'));
   await refreshHub(true);
@@ -324,7 +329,7 @@ function syncPreviewDoc() {
   p.doc = d;
   paintDocCalib();
   if (!hasResult(d)) return;
-  if (isFilled(d)) { p.pages = d.page_count || 1; renderPreview(); return; }
+  if (isFilled(d) || isEnriched(d) || p.rerender) { p.rerender = false; p.pages = d.page_count || 1; renderPreview(); return; }
   $('#manualBtn').classList.remove('hidden');
   $('#manualUndo').classList.toggle('hidden', !(d.manual_boxes && d.manual_boxes.length));
   if ($('#imgBlurred').classList.contains('hidden') || !p.tf) renderPreview();
@@ -344,7 +349,9 @@ async function openFolder(id) {
   showView('folder');
   loadFolderCalib(id);
   loadRules();
+  CP.doc = null; CP.hl = null;
   await refreshFolder(true);
+  if (CP.open) cpCtx();
 }
 async function refreshFolder(first = false) {
   const id = S.folderId;
@@ -362,6 +369,7 @@ async function refreshFolder(first = false) {
   S.docs = data.documents;
   renderDocs();
   syncPreviewDoc();
+  cpRefreshCards();
   const busy = S.docs.some((d) => ACTIVE.includes(d.status));
   if (busy) S.poll = setTimeout(refreshFolder, 1000);
 }
@@ -448,6 +456,8 @@ function openPreview(doc) {
   S.preview = { doc, page: 1, pages: doc.page_count || 1, mode: finished ? 'split' : 'original',
     tf: null, size: null, draw: false };
   $('#previewTitle').textContent = doc.name;
+  CP.doc = doc.doc_id; CP.hl = null; cpSetSel(null); cpCtx();
+  $('#rotateCtl').classList.toggle('hidden', isFilled(doc) || isEnriched(doc));
   $('#manualBtn').classList.toggle('hidden', !FINISHED.includes(doc.status));
   $('#manualBtn').classList.remove('active');
   $('#previewBody').classList.remove('drawing');
@@ -463,7 +473,8 @@ function renderPreview() {
   if (!p) return;
   const finished = hasResult(p.doc);
   const filled = isFilled(p.doc);
-  const names = filled ? { original: 'BLANK', blurred: 'FILLED' } : { original: 'ORIGINAL', blurred: 'BLURRED' };
+  const names = filled ? { original: 'BLANK', blurred: 'FILLED' }
+    : isEnriched(p.doc) ? { original: 'ORIGINAL', blurred: 'SYNTHETIC' } : { original: 'ORIGINAL', blurred: 'BLURRED' };
   $('.pane-original figcaption').textContent = names.original;
   $('.pane-blurred figcaption').textContent = names.blurred;
   $$('#previewSeg button').forEach((b) => {
@@ -519,6 +530,7 @@ function applyPreviewTransform() {
     img.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
   }
   $('#zoomVal').textContent = `${Math.round(scale * 100)}%`;
+  paintHighlights();
 }
 function zoomPreview(factor, cx, cy) {
   const p = S.preview;
@@ -581,7 +593,7 @@ function setupPreviewZoom() {
         drag = { pane, mode: 'draw', start: toImage(pane, e.clientX, e.clientY), sx: e.clientX, sy: e.clientY, rect };
         return;
       }
-      drag = { pane, mode: 'pan', x: e.clientX, y: e.clientY, tx: S.preview.tf.x, ty: S.preview.tf.y };
+      drag = { pane, mode: 'pan', x: e.clientX, y: e.clientY, tx: S.preview.tf.x, ty: S.preview.tf.y, moved: false };
       pane.classList.add('panning');
     });
     pane.addEventListener('pointermove', (e) => {
@@ -594,6 +606,7 @@ function setupPreviewZoom() {
         });
         return;
       }
+      if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 4) drag.moved = true;
       S.preview.tf = { ...S.preview.tf, x: drag.tx + e.clientX - drag.x, y: drag.ty + e.clientY - drag.y, fit: false };
       applyPreviewTransform();
     });
@@ -601,6 +614,11 @@ function setupPreviewZoom() {
       if (drag && drag.mode === 'draw') {
         drag.rect.remove();
         if (e.type === 'pointerup') applyManualBox(drag.start, toImage(pane, e.clientX, e.clientY));
+      } else if (drag && drag.mode === 'pan' && !drag.moved && e.type === 'pointerup' && CP.open) {
+        const pt = toImage(pane, e.clientX, e.clientY);
+        if (S.preview.size && pt.x >= 0 && pt.y >= 0 && pt.x <= S.preview.size.w && pt.y <= S.preview.size.h) {
+          cpSetSel({ page: S.preview.page, x: Math.round(pt.x), y: Math.round(pt.y) });
+        }
       }
       drag = null; pane.classList.remove('panning');
     };
@@ -619,14 +637,26 @@ function setupPreviewZoom() {
     }
     catch (e) { toast(e.message, true); }
   };
+  for (const [id, angle] of [['#rotL', -90], ['#rotR', 90], ['#rotAuto', 'auto']]) $(id).onclick = () => rotateDoc(angle);
   $('#zoomIn').onclick = () => zoomPreview(1.25);
   $('#zoomOut').onclick = () => zoomPreview(0.8);
   $('#zoomFit').onclick = fitPreview;
   $('#zoom100').onclick = () => { if (S.preview && S.preview.tf) zoomPreview(1 / S.preview.tf.scale); };
   window.addEventListener('resize', () => { if (S.preview && (!S.preview.tf || S.preview.tf.fit)) fitPreview(); });
 }
+async function rotateDoc(angle) {
+  const p = S.preview;
+  if (!p) return;
+  try {
+    const r = await api(`${docUrl(p.doc)}/rotate`, { method: 'POST', json: { angle, reprocess: true } });
+    p.doc = r; p.rerender = true; CP.hl = null; cpSetSel(null);
+    toast(`${angle === 'auto' ? 'auto-orienting' : `rotating ${angle > 0 ? 'right' : 'left'} 90°`} — re-scanning${r.manual_boxes_cleared ? ` (${r.manual_boxes_cleared} manual box(es) cleared)` : ''}`);
+    stopPolling(); refreshFolder();
+  } catch (e) { toast(e.message, true); }
+}
 function closePreview() {
   S.preview = null;
+  CP.hl = null; cpSetSel(null);
   $('#preview').classList.add('hidden');
   $('#imgOriginal').removeAttribute('src'); $('#imgBlurred').removeAttribute('src');
 }
@@ -682,13 +712,160 @@ async function loadRules() {
   let rules = [];
   try { rules = (await api('/api/learned-rules')).rules; } catch (_) { return; }
   $('#rulesCount').textContent = rules.length;
-  $('#rulesList').innerHTML = rules.length ? rules.map((r) => `<li data-id="${esc(r.id)}">
+  $('#rulesList').innerHTML = rules.length ? rules.map((r) => (r.type && r.type !== 'label' ? `<li class="r-policy" data-id="${esc(r.id)}">
+      <span class="r-label">${esc(r.diff)}</span>
+      <span class="r-meta">${r.type} rule · taught in words · used ${r.hits}× · ${fmtDate(r.created)}</span>` : `<li data-id="${esc(r.id)}">
       <span class="r-label">"${esc(r.label)}"</span>
-      <span class="r-meta">value ${r.relation === 'right' ? 'right of' : 'below'} the label · ${esc(r.shape)} · used ${r.hits}× · ${fmtDate(r.created)}</span>
+      <span class="r-meta">value ${r.relation === 'right' ? 'right of' : 'below'} the label · ${esc(r.shape)} · used ${r.hits}× · ${fmtDate(r.created)}</span>`) + `
       <button class="btn btn-ghost btn-sm r-del" data-del="${esc(r.id)}" title="Forget this rule">✕</button></li>`).join('')
     : '<li class="rules-empty">// nothing learned yet — draw a [ + MANUAL BLUR BOX ] next to a label the detector missed</li>';
 }
-function toggleRules(open) { $('#rulesDrawer').classList.toggle('hidden', !open); if (open) loadRules(); }
+function toggleRules(open) {
+  $('#rulesDrawer').classList.toggle('hidden', !open);
+  if (open) { toggleCopilot(false); loadRules(); }
+}
+
+// ------------------------------------------------------------------ AI copilot
+const CARD_LABEL = { redacted: 'DOWNLOAD REDACTED', original: 'DOWNLOAD ORIGINAL', enriched: 'DOWNLOAD ENRICHED',
+  zip: 'DOWNLOAD ZIP', audit_report: 'AUDIT REPORT' };
+function md(text) {                                // tiny, safe markdown: escape first, then a few constructs
+  const blocks = String(text || '').split(/```/);
+  return blocks.map((b, i) => {
+    if (i % 2) {                                    // fenced code (diff lines get a class)
+      const body = b.replace(/^[a-z]*\n/, '');
+      return `<pre>${body.split('\n').map((l) => `<span class="${l.startsWith('+') ? 'd-add' : l.startsWith('-') ? 'd-del' : ''}">${esc(l)}</span>`).join('\n')}</pre>`;
+    }
+    const inline = (t) => esc(t).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>');
+    const out = []; let list = [];
+    const flush = () => { if (list.length) { out.push(`<ul>${list.map((x) => `<li>${inline(x)}</li>`).join('')}</ul>`); list = []; } };
+    for (const line of b.split('\n')) {
+      const m = line.match(/^\s*[-*]\s+(.*)/);
+      if (m) { list.push(m[1]); continue; }
+      flush();
+      if (line.trim()) out.push(`<p>${inline(line)}</p>`);
+    }
+    flush();
+    return out.join('');
+  }).join('');
+}
+function cpDocName(id) { const d = S.docs.find((x) => x.doc_id === id); return d ? d.name : id; }
+function cpCtx() {
+  const f = S.view === 'folder' ? ($('#folderTitle').dataset.orig || S.folderId) : null;
+  const doc = S.preview ? S.preview.doc.doc_id : CP.doc;
+  $('#cpCtx').textContent = f ? `folder: ${f}${doc ? ` · doc: ${cpDocName(doc)}` : ' · no document selected'}` : '// open a folder to work on its documents';
+  $$('#cpChips .chip').forEach((c) => { c.disabled = !f; });
+}
+function cpLog(html, cls) {
+  const log = $('#cpLog');
+  log.querySelector('.cp-empty')?.remove();
+  const el = document.createElement('div');
+  el.className = `msg ${cls}`;
+  el.innerHTML = html;
+  log.appendChild(el);
+  log.scrollTop = log.scrollHeight;
+  return el;
+}
+function cpCard(a) {
+  const label = CARD_LABEL[a.type] || 'DOWNLOAD';
+  const pending = a.pending ? ' pending' : '';
+  return `<a class="dl-card${pending}" href="${esc(a.download_url)}" download ${a.doc_id ? `data-doc="${esc(a.doc_id)}"` : ''}>[ ${label} ]<small>${esc(a.filename || '')}${a.pending ? ' · preparing…' : ''}</small></a>`;
+}
+function cpRefreshCards() {
+  for (const card of $$('#cpLog .dl-card.pending[data-doc]')) {
+    const d = S.docs.find((x) => x.doc_id === card.dataset.doc);
+    if (!d) continue;
+    if (hasResult(d)) { card.classList.remove('pending'); card.querySelector('small').textContent = d.name; }
+    else if (d.status === 'ERROR') { card.classList.replace('pending', 'failed'); card.querySelector('small').textContent = 'failed'; }
+  }
+}
+function cpSetSel(sel) {
+  CP.sel = sel;
+  const box = $('#cpSel');
+  $$('.sel-dot').forEach((el) => el.remove());
+  if (!sel) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+  box.innerHTML = `<span>point (${sel.x}, ${sel.y}) · page ${sel.page}</span>
+    <button type="button" class="chip" data-sel="why">Why was this blurred?</button>
+    <button type="button" class="chip" data-sel="clear">✕</button>`;
+  box.classList.remove('hidden');
+  paintHighlights();
+}
+function paintHighlights() {
+  $$('.hl-box, .sel-dot').forEach((el) => el.remove());
+  const p = S.preview;
+  if (!p || !p.tf) return;
+  const pane = $('.pane-blurred');
+  const { scale, x, y } = p.tf;
+  if (CP.hl && CP.hl.doc_id === p.doc.doc_id) {
+    for (const [pg, bx, by, bw, bh] of CP.hl.boxes) {
+      if (pg !== p.page) continue;
+      const el = document.createElement('div');
+      el.className = 'hl-box';
+      Object.assign(el.style, { left: `${x + bx * scale - 3}px`, top: `${y + by * scale - 3}px`, width: `${bw * scale + 6}px`, height: `${bh * scale + 6}px` });
+      pane.appendChild(el);
+    }
+  }
+  if (CP.sel && CP.sel.page === p.page) {
+    const dot = document.createElement('div');
+    dot.className = 'sel-dot';
+    Object.assign(dot.style, { left: `${x + CP.sel.x * scale}px`, top: `${y + CP.sel.y * scale}px` });
+    pane.appendChild(dot);
+  }
+}
+function cpApply(actions) {
+  for (const a of actions || []) {
+    if (a.type === 'refresh_canvas') {
+      if (S.preview && (!a.doc_id || a.doc_id === S.preview.doc.doc_id)) S.preview.rerender = true;
+      CP.hl = null;
+      if (S.view === 'folder') { stopPolling(); refreshFolder(); }
+    } else if (a.type === 'update_rules_panel') loadRules();
+    else if (a.type === 'highlight_boxes') { CP.hl = { doc_id: a.doc_id, boxes: a.boxes }; paintHighlights(); }
+  }
+}
+async function cpSend(message, action) {
+  if (CP.busy) return;
+  if (S.view !== 'folder') { toast('open a folder first', true); return; }
+  const doc = S.preview ? S.preview.doc.doc_id : CP.doc;
+  if (action && ['rotate', 'explain', 'synthetic'].includes(action.type) && !doc) { toast('open a document preview first', true); return; }
+  if (message) cpLog(esc(message), 'user');
+  else if (action) cpLog(esc(action.label || action.type), 'user');
+  CP.busy = true;
+  const wait = cpLog('working', 'thinking');
+  try {
+    const body = { folder_id: S.folderId, message: message || '', current_doc_id: doc || null, selection: CP.sel || null, action: action || null };
+    if (body.action) delete body.action.label;
+    const r = await api('/api/chat', { method: 'POST', json: body });
+    wait.remove();
+    const offers = (r.ui_actions || []).filter((a) => a.type === 'offer_whitelist');
+    const extra = (r.attachments || []).map(cpCard).join('') +
+      offers.map((o) => `<button type="button" class="chip" data-wl='${esc(JSON.stringify({ type: 'whitelist', rule: o.rule, doc_id: o.doc_id, label: o.label }))}'>${esc(o.label || 'whitelist this')}</button>`).join('');
+    cpLog(md(r.reply) + (extra ? `<div class="msg-actions">${extra}</div>` : ''), r.mode === 'error' ? 'bot err' : 'bot');
+    cpApply(r.ui_actions);
+    cpRefreshCards();
+  } catch (e) { wait.remove(); cpLog(esc(e.message), 'bot err'); }
+  CP.busy = false;
+}
+async function cpStatus() {
+  try {
+    const st = await api('/api/chat/status');
+    CP.llm = st.llm_available;
+    $('#cpStatus').textContent = st.llm_available ? `· ${st.model || st.provider}` : '· offline mode';
+  } catch (_) { $('#cpStatus').textContent = ''; }
+}
+function toggleCopilot(open) {
+  CP.open = open;
+  $('#copilot').classList.toggle('hidden', !open);
+  document.body.classList.toggle('copilot-open', open);
+  $('#copilotBtn').classList.toggle('active', open);
+  if (!open) { cpSetSel(null); return; }
+  $('#rulesDrawer').classList.add('hidden');
+  cpCtx(); cpStatus();
+  if (!$('#cpLog').children.length) {
+    $('#cpLog').innerHTML = '<div class="cp-empty">// ask about the open folder, or use a chip. Click a blurred area in the preview to ask about it.</div>';
+  }
+  if (S.preview && S.preview.tf) setTimeout(fitPreview, 220);
+  $('#cpInput').focus();
+}
 
 // ------------------------------------------------------------------ wiring
 function bind() {
@@ -723,6 +900,30 @@ function bind() {
   $('#docRows').onclick = onDocAction;
   $('#autofillBtn').onclick = openAutofill;
   $('#rulesBtn').onclick = () => toggleRules($('#rulesDrawer').classList.contains('hidden'));
+  $('#copilotBtn').onclick = () => toggleCopilot(!CP.open);
+  $('#cpClose').onclick = () => toggleCopilot(false);
+  $('#cpClear').onclick = async () => { try { await api('/api/chat', { method: 'DELETE' }); } catch (_) { /* ignore */ } $('#cpLog').innerHTML = ''; toggleCopilot(true); };
+  $('#cpForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = $('#cpInput').value.trim();
+    if (!text) return;
+    $('#cpInput').value = '';
+    cpSend(text, null);
+  });
+  $('#cpInput').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#cpForm').requestSubmit(); } });
+  $('#cpChips').onclick = (e) => {
+    const chip = e.target.closest('[data-action]');
+    if (chip) cpSend(null, { ...JSON.parse(chip.dataset.action), label: chip.textContent });
+  };
+  $('#cpSel').onclick = (e) => {
+    const act = e.target.closest('[data-sel]')?.dataset.sel;
+    if (act === 'clear') cpSetSel(null);
+    if (act === 'why') cpSend(null, { type: 'explain', x: CP.sel.x, y: CP.sel.y, page: CP.sel.page, label: 'Why was this blurred?' });
+  };
+  $('#cpLog').onclick = (e) => {
+    const wl = e.target.closest('[data-wl]');
+    if (wl) { const a = JSON.parse(wl.dataset.wl); wl.disabled = true; cpSend(null, a); }
+  };
   $('#rulesClose').onclick = () => toggleRules(false);
   $('#rulesList').onclick = async (e) => {
     const id = e.target.closest('[data-del]')?.dataset.del;
@@ -764,6 +965,7 @@ function bind() {
   document.addEventListener('keydown', (e) => {
     if (!S.preview) return;
     if (e.target.closest && e.target.closest('.calib') && e.key !== 'Escape') return;   // sliders own their keys
+    if (e.target.closest && e.target.closest('#copilot')) return;                       // typing in the chat
     if (e.key === 'Escape') { if (S.preview.draw) setDrawMode(false); else closePreview(); return; }
     if (e.key === 'b' || e.key === 'B') $('#manualBtn').click();
     if (e.key === 'ArrowRight') $('#pageNext').click();

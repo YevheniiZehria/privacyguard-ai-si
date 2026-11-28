@@ -28,6 +28,8 @@ import queue
 import re
 import secrets
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -44,6 +46,11 @@ from pydantic import BaseModel, Field
 
 from server import config  # noqa: F401  (loads .env)
 
+if __name__ == "__main__":
+    # `python -m ui.api` runs this file as __main__; register it as `ui.api` too, so `from ui import api` (the copilot
+    # backend) reuses THIS module — its STORE, job queue and worker — instead of importing an orphan second copy.
+    sys.modules.setdefault("ui.api", sys.modules[__name__])
+
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
 ALLOWED_EXT = {".png", ".jpg", ".jpeg", ".pdf"}
@@ -59,9 +66,11 @@ SESSION_TTL_S = 12 * 3600
 
 FOLDER_RE = re.compile(r"^f_[0-9a-f]{8}$")
 DOC_RE = re.compile(r"^d_[0-9a-f]{10}$")
+PKG_RE = re.compile(r"^pkg_[0-9a-f]{8}$")
 ACTIVE = ("QUEUED", "SCANNING")
 FINISHED = ("BLURRED", "REVIEW")      # REVIEW = redacted, but the verification pass still found PII-like text
 FILLED = "FILLED"                     # form auto-filled from an ID card (contains PII — never in the blurred zip)
+ENRICHED = "ENRICHED"                 # synthetic copy: detected values replaced with valid fake data (smart masking)
 SOURCE = "SOURCE"                     # stored as an auto-fill input, not scanned / redacted
 EXTRA_FIELDS = ("phone", "email", "date", "purpose")
 AUTOFILL_EXTRAS: dict[str, dict[str, str]] = {}   # doc_id -> user extras; memory only, never in metadata.json
@@ -144,6 +153,14 @@ class Store:
         if not pdoc:
             return []
         out = self.root / folder_id / "out"
+        if doc.get("role") == "enriched":           # original = the deskewed source, blurred = the synthetic copy
+            if kind == "filled":
+                return []
+            if kind == "original":
+                paths = [out / "work" / f"{pdoc}_p{i}.png" for i in range(1, n + 1)]
+            else:
+                paths = [out / f"synthetic_{pdoc}{'' if i == 1 else f'_p{i}'}.png" for i in range(1, n + 1)]
+            return [p for p in paths if p.is_file()]
         if doc.get("role") == "filled":             # original = the blank form, filled = the auto-filled pages
             if kind == "blurred":
                 return []
@@ -242,7 +259,7 @@ def folder_summary(meta: dict) -> dict:
     return {"folder_id": meta["folder_id"], "name": meta["name"], "created": meta["created"],
             "calibration": folder_calibration(meta), "document_count": len(docs),
             "blurred_count": sum(1 for d in docs if d["status"] in FINISHED),
-            "filled_count": sum(1 for d in docs if d["status"] == FILLED),
+            "filled_count": sum(1 for d in docs if d["status"] in (FILLED, ENRICHED)),
             "processing_count": sum(1 for d in docs if d["status"] in ACTIVE)}
 
 
@@ -277,6 +294,8 @@ def process_document(folder_id: str, doc_id: str, pipe) -> None:
         return
     if doc.get("pending_job") == "autofill":
         return run_autofill(folder_id, meta, doc, pipe)
+    if doc.get("pending_job") == "synthetic":
+        return run_synthetic(folder_id, meta, doc, pipe)
     cal = doc_calibration(meta, doc)
     reapply = (doc.get("pending_job") == "reapply" and bool(doc.get("pipeline_doc_id"))
                and plan_path(folder_id, doc["pipeline_doc_id"]).is_file())
@@ -290,8 +309,10 @@ def process_document(folder_id: str, doc_id: str, pipe) -> None:
             det_id = pipe.import_plan(pdoc, pages, plan, extra_boxes=_manual_rects(doc))
             page_count = len(pages)
         else:
-            ocr = pipe.ocr_document(str(store.original_path(folder_id, doc)))
+            ocr = pipe.ocr_document(str(store.original_path(folder_id, doc)), rotation=int(doc.get("rotation") or 0),
+                                    auto_orient=doc.get("rotation_mode") != "manual")
             pdoc, page_count = ocr["doc_id"], ocr["page_count"]
+            store.update_doc(folder_id, doc_id, rotation=int(ocr.get("orientation") or 0))
             det_id = pipe.detect_pii(pdoc, use_local_slm=bool(cal.get("deep_scan")) and slm_available())["detection_id"]
             plan_path(folder_id, pdoc).write_text(json.dumps(pipe.export_plan(det_id)), encoding="utf-8")
             pipe.vault.get_detection(det_id).boxes += _manual_rects(doc)   # user's boxes survive a rescan
@@ -310,6 +331,39 @@ def process_document(folder_id: str, doc_id: str, pipe) -> None:
             shutil.rmtree(store.root / folder_id, ignore_errors=True)   # folder deleted mid-scan
 
 
+def _rot(src: dict) -> dict:
+    return {"rotation": int(src.get("rotation") or 0), "auto_orient": src.get("rotation_mode") != "manual"}
+
+
+def run_synthetic(folder_id: str, meta: dict, doc: dict, pipe) -> None:
+    """Smart masking: the source upload -> a copy whose detected values are replaced by valid synthetic data."""
+    store = STORE
+    doc_id = doc["doc_id"]
+    store.update_doc(folder_id, doc_id, status="SCANNING", error=None)
+    pipe.output_dir = store.root / folder_id / "out"
+    try:
+        src = next((d for d in meta["documents"] if d["doc_id"] == (doc.get("source_ids") or [None])[0]), None)
+        if not src or not src.get("stored"):
+            raise ValueError("the source document was deleted")
+        ocr = pipe.ocr_document(str(store.original_path(folder_id, src)), **_rot(src))
+        det = pipe.detect_pii(ocr["doc_id"], use_local_slm=bool(doc_calibration(meta, src).get("deep_scan"))
+                              and slm_available())
+        out = pipe.synthetic_mask(ocr["doc_id"], det["detection_id"],
+                                  doc_calibration(meta, src).get("blur_level", 7))
+        store.update_doc(folder_id, doc_id, status=ENRICHED, pipeline_doc_id=ocr["doc_id"],
+                         page_count=out["page_count"], replaced_types=out["replaced"],
+                         replaced_count=out["replaced_count"], residual_pii_count=out["leak_count"],
+                         pending_job=None, processed=time.time())
+        notify_tts({"documents_processed": 1, "boxes_redacted": out["replaced_count"], "status": "completed"})
+    except Exception as exc:                       # error messages never contain document text
+        store.update_doc(folder_id, doc_id, status="ERROR", pending_job=None,
+                         error=f"{type(exc).__name__}: {exc}"[:300])
+    finally:
+        pipe.vault.clear()
+        if not (store.root / folder_id / "metadata.json").exists():
+            shutil.rmtree(store.root / folder_id, ignore_errors=True)
+
+
 def run_autofill(folder_id: str, meta: dict, doc: dict, pipe) -> None:
     """ID card + blank form (originals on disk) -> filled form pages in out/. Only field KEYS reach metadata."""
     store = STORE
@@ -324,18 +378,21 @@ def run_autofill(folder_id: str, meta: dict, doc: dict, pipe) -> None:
         id_src, form_src = (by_id.get(x) for x in (doc.get("source_ids") or [None, None]))
         if not id_src or not form_src:
             raise ValueError("the ID card or the form was deleted")
-        id_pdoc = pipe.ocr_document(str(store.original_path(folder_id, id_src)))["doc_id"]
+        id_pdoc = pipe.ocr_document(str(store.original_path(folder_id, id_src)), **_rot(id_src))["doc_id"]
         prof = pipe.extract_id_profile(id_pdoc)
         if not prof["field_count"]:
             raise ValueError("no ID card fields recognised in the selected source document")
-        form = pipe.ocr_document(str(store.original_path(folder_id, form_src)))
+        enriched = pipe.enrich_profile(id_pdoc)["enriched_fields"]   # derived from a valid CNP, field names only
+        form = pipe.ocr_document(str(store.original_path(folder_id, form_src)), **_rot(form_src))
         res = pipe.fill_form_from_id(id_pdoc, form["doc_id"], extras)
         for f in work.glob(f"{form['doc_id']}_src_*"):    # keep only the deskewed blank pages (preview)
             f.unlink(missing_ok=True)
         store.update_doc(folder_id, doc_id, status=FILLED, pipeline_doc_id=res["filled_doc_id"],
                          form_pipeline_doc_id=form["doc_id"], page_count=res["page_count"],
                          filled_fields=res["fields_filled"], unfilled_fields=res["unfilled_fields"],
-                         pending_job=None, processed=time.time())
+                         enriched_fields=enriched, pending_job=None, processed=time.time())
+        if doc.get("then_anonymize"):              # "fill_redacted" from the copilot: blur a copy as well
+            anonymize_copy(folder_id, doc_id)
     except Exception as exc:                       # error messages never contain document text
         store.update_doc(folder_id, doc_id, status="ERROR", pending_job=None,
                          error=f"{type(exc).__name__}: {exc}"[:300])
@@ -382,13 +439,40 @@ def apply_manual_boxes(folder_id: str, doc: dict, boxes: list[list[int]], cal: d
 
 def worker_loop() -> None:
     from server.pipeline import PrivacyPipeline
-    pipe = PrivacyPipeline()
+    pipe = PrivacyPipeline(link_secret=link_secret())
     while True:
         folder_id, doc_id = JOBS.get()
         try:
             process_document(folder_id, doc_id, pipe)
         finally:
             JOBS.task_done()
+
+
+def link_secret() -> bytes:
+    """Random per-workspace HMAC key (git-ignored file): plan files carry link hashes keyed by it, so documents of
+    one person can be grouped again after the in-memory vault was cleared. Never leaves the machine."""
+    path = STORE.root / ".link_secret"
+    with STORE.lock:
+        try:
+            raw = bytes.fromhex(path.read_text(encoding="utf-8").strip())
+            if len(raw) >= 16:
+                return raw
+        except (OSError, ValueError):
+            pass
+        raw = secrets.token_bytes(32)
+        path.write_text(raw.hex(), encoding="utf-8")
+        return raw
+
+
+def notify_tts(stats: dict) -> None:
+    """Spoken completion notice for longer copilot jobs (local TTS in a separate process; never during tests)."""
+    if os.getenv("TTS_ENABLED", "true").lower() in ("0", "false", "no") or os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        subprocess.Popen([sys.executable, "-m", "agent.tts_notifier", json.dumps(stats)], cwd=str(ROOT),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
 
 
 def start_worker() -> None:
@@ -452,6 +536,7 @@ def login(req: LoginRequest) -> JSONResponse:
 
 @app.post("/api/logout")
 def logout(request: Request) -> JSONResponse:
+    CHATS.pop(_token(request) or "", None)
     SESSIONS.drop(_token(request))
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(SESSION_COOKIE, path="/")
@@ -578,10 +663,11 @@ def rescan_document(folder_id: str, doc_id: str) -> dict:
             raise HTTPException(409, "Document is already being processed")
         _remove_outputs(folder_id, doc)
         refill = doc.get("role") == "filled"
+        resynth = doc.get("role") == "enriched"
         doc = STORE.update_doc(folder_id, doc_id, status="QUEUED", pipeline_doc_id=None, page_count=None,
                                boxes_drawn=None, residual_pii_count=None, processed=None, error=None,
-                               pending_job="autofill" if refill else "scan",
-                               role="filled" if refill else None)
+                               pending_job="autofill" if refill else "synthetic" if resynth else "scan",
+                               role="filled" if refill else "enriched" if resynth else None)
     JOBS.put((folder_id, doc_id))
     return public_doc(doc)
 
@@ -811,7 +897,8 @@ def redact_source(folder_id: str, doc_id: str) -> dict:
 @api.get("/learned-rules")
 def list_learned_rules() -> dict:
     from server.rule_learner import RuleStore
-    return {"rules": [r.public() for r in RuleStore.shared().rules()]}
+    store = RuleStore.shared()
+    return {"rules": [{**r.public(), "type": "label"} for r in store.rules()] + [r.public() for r in store.policy()]}
 
 
 @api.delete("/learned-rules/{rule_id}")
@@ -864,15 +951,17 @@ def _export(folder_id: str, doc: dict) -> tuple[str, bytes]:
             raise HTTPException(404, "Filled document not available")
         return f"{stem}.png", pages[0].read_bytes()
     pages = STORE.page_paths(folder_id, doc, "blurred")
-    if doc["status"] not in FINISHED or not pages:
+    if doc["status"] not in (*FINISHED, ENRICHED) or not pages:
         raise HTTPException(404, "Document not redacted yet")
+    suffix = "synthetic" if doc["status"] == ENRICHED else "blurred"
+    stem = stem.removesuffix("_synthetic")
     if len(pages) == 1:
-        return f"{stem}_blurred.png", pages[0].read_bytes()
+        return f"{stem}_{suffix}.png", pages[0].read_bytes()
     from PIL import Image
     images = [Image.open(p).convert("RGB") for p in pages]
     buf = io.BytesIO()
     images[0].save(buf, "PDF", save_all=True, append_images=images[1:], resolution=300)
-    return f"{stem}_blurred.pdf", buf.getvalue()
+    return f"{stem}_{suffix}.pdf", buf.getvalue()
 
 
 @api.get("/folders/{folder_id}/documents/{doc_id}/download")
@@ -905,6 +994,321 @@ def download_all(folder_id: str) -> Response:
     fname = f"{_safe_name(meta['name'])}_blurred.zip"
     return Response(buf.getvalue(), media_type="application/zip",
                     headers={"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store"})
+
+
+# ----------------------------------------------------------------------------- rotation
+class RotateRequest(BaseModel):
+    angle: Literal[90, -90, 180, 270, "auto"] = 90
+    reprocess: bool = True
+
+
+def queue_rotation(folder_id: str, doc_id: str, angle: int | str, reprocess: bool = True) -> dict:
+    """Non-destructive rotation: the upload stays untouched; a cumulative quarter-turn (or auto-orientation) is
+    stored in metadata.json and applied when the page is loaded for OCR / redaction. Manual boxes belong to the
+    old frame and are dropped."""
+    with STORE.lock:
+        doc = _doc(folder_id, doc_id)
+        if doc["status"] in ACTIVE:
+            raise HTTPException(409, "Document is already being processed")
+        if not doc.get("stored"):
+            raise HTTPException(409, "Only uploaded documents can be rotated (re-run the fill / synthetic copy)")
+        if angle == "auto":
+            fields = {"rotation": 0, "rotation_mode": "auto"}
+        else:
+            fields = {"rotation": (int(doc.get("rotation") or 0) + int(angle)) % 360, "rotation_mode": "manual"}
+        cleared = len(doc.get("manual_boxes") or [])
+        fields["manual_boxes"] = []
+        if not reprocess or doc["status"] == SOURCE:   # stored auto-fill inputs are rotated, not scanned
+            return {**STORE.update_doc(folder_id, doc_id, **fields), "manual_boxes_cleared": cleared}
+        _remove_outputs(folder_id, doc)
+        doc = STORE.update_doc(folder_id, doc_id, status="QUEUED", pipeline_doc_id=None, page_count=None,
+                               boxes_drawn=None, residual_pii_count=None, processed=None, error=None,
+                               pending_job="scan", **fields)
+    JOBS.put((folder_id, doc_id))
+    return {**doc, "manual_boxes_cleared": cleared}
+
+
+def _rotate_response(folder_id: str, doc_id: str, req: RotateRequest) -> dict:
+    doc = queue_rotation(folder_id, doc_id, req.angle, req.reprocess)
+    base = f"/api/folders/{folder_id}/documents/{doc_id}"
+    return {**public_doc(doc), "manual_boxes_cleared": doc.get("manual_boxes_cleared", 0),
+            "preview": {"original": f"{base}/image/original", "blurred": f"{base}/image/blurred"},
+            "ui_actions": [{"type": "refresh_canvas", "doc_id": doc_id}]}
+
+
+@api.post("/folders/{folder_id}/documents/{doc_id}/rotate")
+def rotate_document(folder_id: str, doc_id: str, req: RotateRequest) -> dict:
+    return _rotate_response(folder_id, doc_id, req)
+
+
+@api.post("/documents/{doc_id}/rotate")
+def rotate_document_any(doc_id: str, req: RotateRequest) -> dict:
+    """Same as above without the folder id (the folder is looked up)."""
+    if not DOC_RE.match(doc_id):
+        raise HTTPException(404, "Unknown document")
+    for f in STORE.list():
+        if any(d["doc_id"] == doc_id for d in STORE.load(f["folder_id"])["documents"]):
+            return _rotate_response(f["folder_id"], doc_id, req)
+    raise HTTPException(404, "Unknown document")
+
+
+# ----------------------------------------------------------------------------- copilot helpers
+def _plan(folder_id: str, doc: dict) -> dict | None:
+    pdoc = doc.get("pipeline_doc_id")
+    if not pdoc or doc.get("role") in ("filled", "enriched"):
+        return None
+    path = plan_path(folder_id, pdoc)
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _page_sizes(folder_id: str, doc: dict) -> dict[int, tuple[int, int]]:
+    from PIL import Image
+    sizes = {}
+    for i, p in enumerate(STORE.page_paths(folder_id, doc, "original"), start=1):
+        with Image.open(p) as im:
+            sizes[i] = im.size
+    return sizes
+
+
+def explain_document(folder_id: str, doc_id: str, x: float | None, y: float | None, page: int = 1) -> dict:
+    from server.policy_engine import explain_boxes
+    doc = _doc(folder_id, doc_id)
+    plan = _plan(folder_id, doc)
+    if plan is None:
+        raise HTTPException(409, "No redaction plan for this document (not scanned, or a filled / synthetic copy)")
+    boxes = [*plan.get("boxes", []), *(doc.get("manual_boxes") or [])]
+    out = explain_boxes(boxes, plan.get("box_meta") or [], _page_sizes(folder_id, doc), x, y, page)
+    out["policy_allowed"] = int(plan.get("policy_allowed") or 0)
+    return out
+
+
+def queue_synthetic(folder_id: str, src_id: str) -> dict:
+    with STORE.lock:
+        src = _doc(folder_id, src_id)
+        if not src.get("stored"):
+            raise HTTPException(409, "Synthetic copies are made from uploaded documents")
+        meta = STORE.load(folder_id)
+        doc_id = f"d_{uuid.uuid4().hex[:10]}"
+        doc = {"doc_id": doc_id, "name": f"{Path(src['name']).stem}_synthetic.png", "stored": "",
+               "size": src["size"], "created": time.time(), "status": "QUEUED", "role": "enriched",
+               "source_ids": [src_id], "pending_job": "synthetic", "pipeline_doc_id": None, "page_count": None,
+               "processed": None, "error": None}
+        meta["documents"].append(doc)
+        STORE.save(meta)
+    JOBS.put((folder_id, doc_id))
+    return doc
+
+
+def queue_fill(folder_id: str, id_doc_id: str, form_doc_id: str, redact_copy: bool = False) -> dict:
+    doc = autofill(folder_id, AutofillRequest(id_doc_id=id_doc_id, form_doc_id=form_doc_id))
+    if redact_copy:
+        doc = STORE.update_doc(folder_id, doc["doc_id"], then_anonymize=True) or doc
+    return doc
+
+
+def linked_doc_ids(folder_id: str, entity_id: str) -> set[str]:
+    """Documents of the same person as ``entity_id`` (a doc id or cluster_N), from persisted link hashes."""
+    from server.entity_linker import EntityLinker
+    linker = EntityLinker()
+    with STORE.lock:
+        docs = STORE.load(folder_id)["documents"]
+    for d in docs:
+        plan = _plan(folder_id, d)
+        if plan and plan.get("link_hashes"):
+            linker.update_document(d["doc_id"], {t: set(hs) for t, hs in plan["link_hashes"].items()})
+    res = linker.link()
+    if entity_id.startswith("cluster_"):
+        return next((set(c["doc_ids"]) for c in res["clusters"] if c["cluster_id"] == entity_id), set())
+    out = {entity_id}
+    for c in res["clusters"]:
+        if entity_id in c["doc_ids"]:
+            out |= set(c["doc_ids"])
+    return out
+
+
+def export_version(folder_id: str, doc: dict, version: str) -> tuple[str, Path, str] | None:
+    """(file name, path on disk, doc_id) of one version of a document, or None when it does not exist (yet)."""
+    out_dir = STORE.root / folder_id / "out" / "packages"
+    if version == "original":
+        if not doc.get("stored"):
+            return None
+        src = STORE.original_path(folder_id, doc)
+        return (doc["name"], src, doc["doc_id"]) if src.is_file() else None
+    ok = doc["status"] in FINISHED if version == "redacted" else doc["status"] in (FILLED, ENRICHED)
+    if not ok:
+        return None
+    try:
+        name, data = _export(folder_id, doc)
+    except HTTPException:
+        return None
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out_dir / f"tmp_{doc['doc_id']}{Path(name).suffix}"
+    tmp.write_bytes(data)
+    return name, tmp, doc["doc_id"]
+
+
+def audit_data(folder_id: str, doc_id: str) -> dict:
+    """Value-free audit facts: statuses, counts per entity type / detector, rules applied, calibration."""
+    from server.policy_engine import explain_boxes
+    from server.rule_learner import RuleStore
+    doc = _doc(folder_id, doc_id)
+    plan = _plan(folder_id, doc)
+    by_type = []
+    if plan:
+        by_type = explain_boxes(plan.get("boxes", []), plan.get("box_meta") or [], {}).get("by_type", [])
+    cal = doc.get("calibration") or {}
+    return {"status": doc["status"], "role": doc.get("role") or "upload", "rotation": int(doc.get("rotation") or 0),
+            "page_count": doc.get("page_count") or 0, "boxes_drawn": doc.get("boxes_drawn") or 0,
+            "residual_pii_count": doc.get("residual_pii_count") or 0,
+            "verify_status": "PASS" if doc["status"] == "BLURRED" else "FAIL" if doc["status"] == "REVIEW" else None,
+            "total_boxes": len(plan.get("boxes", [])) if plan else 0,
+            "policy_allowed": int(plan.get("policy_allowed") or 0) if plan else 0,
+            "calibration": {k: cal.get(k) for k in ("blur_level", "padding_px", "mode", "deep_scan")},
+            "by_type": by_type, "rules_applied": [r.public()["diff"] for r in RuleStore.shared().policy()],
+            "replaced": doc.get("replaced_types") or {}, "manual": len(doc.get("manual_boxes") or [])}
+
+
+@api.get("/folders/{folder_id}/documents/{doc_id}/audit")
+def audit_report(folder_id: str, doc_id: str) -> Response:
+    a = audit_data(folder_id, doc_id)
+    lines = [f"# PrivacyGuard audit — {doc_id}", "", f"- generated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+             f"- status: **{a['status']}** (verification: {a['verify_status'] or 'n/a'})",
+             f"- role: {a['role']} · pages: {a['page_count']} · rotation: {a['rotation']}°",
+             f"- redacted regions: {a['boxes_drawn']} (plan: {a['total_boxes']}, manual: {a['manual']})",
+             f"- residual PII-like findings after redaction: {a['residual_pii_count']}",
+             f"- calibration: {json.dumps(a['calibration'])}", f"- values left visible by allow rules: "
+             f"{a['policy_allowed']}", "", "## Detections (types and detectors only — no values)", ""]
+    lines += [f"- {t['type']}: {t['boxes']} region(s) · detectors: {', '.join(t['sources'] or ['-'])} · rules: "
+              f"{', '.join(t['rules'] or ['-'])}" for t in a["by_type"]] or ["- (no plan available)"]
+    if a["replaced"]:
+        lines += ["", "## Synthetic replacements", ""] + [f"- {k}: {v}" for k, v in a["replaced"].items()]
+    lines += ["", "## Policy rules in force", ""] + ([f"    {r}" for r in a["rules_applied"]] or ["- none"])
+    return Response("\n".join(lines) + "\n", media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="audit_{doc_id}.md"',
+                             "Cache-Control": "no-store"})
+
+
+@api.get("/folders/{folder_id}/documents/{doc_id}/original")
+def download_original(folder_id: str, doc_id: str) -> FileResponse:
+    doc = _doc(folder_id, doc_id)
+    src = STORE.original_path(folder_id, doc) if doc.get("stored") else None
+    if not src or not src.is_file():
+        raise HTTPException(404, "Original not available")
+    return FileResponse(src, filename=doc["name"], headers={"Cache-Control": "no-store"})
+
+
+@api.get("/folders/{folder_id}/packages/{pkg}")
+def download_package(folder_id: str, pkg: str) -> FileResponse:
+    pkg = pkg.removesuffix(".zip")
+    if not PKG_RE.match(pkg):
+        raise HTTPException(404, "Unknown package")
+    path = STORE.folder_dir(folder_id) / "out" / "packages" / f"{pkg}.zip"
+    if not path.is_file():
+        raise HTTPException(404, "Unknown package")
+    return FileResponse(path, media_type="application/zip", filename=f"privacyguard_{pkg}.zip",
+                        headers={"Cache-Control": "no-store"})
+
+
+# ----------------------------------------------------------------------------- copilot chat
+CHATS: dict[str, list[dict]] = {}              # session token -> chat history (masked user text + replies)
+CHAT_PROVIDER = os.getenv("COPILOT_PROVIDER", "env").strip() or "env"
+
+
+class ChatSelection(BaseModel):
+    page: int = Field(1, ge=1)
+    x: float = Field(..., ge=0)
+    y: float = Field(..., ge=0)
+
+
+class ChatRequest(BaseModel):
+    folder_id: str | None = Field(None, pattern=FOLDER_RE.pattern)
+    message: str = Field("", max_length=2000)
+    current_doc_id: str | None = Field(None, pattern=DOC_RE.pattern)
+    selection: ChatSelection | None = None
+    action: dict | None = None
+
+
+def chat_llm():
+    """(llm, model) for the copilot, or None when no provider is configured. Tests may monkeypatch this."""
+    from agent.orchestrator import LLMConfigError, make_llm
+    try:
+        return make_llm(CHAT_PROVIDER)
+    except (LLMConfigError, KeyError):
+        return None
+
+
+@api.get("/chat/status")
+def chat_status() -> dict:
+    from agent.orchestrator import resolve_provider
+    _, key, model = resolve_provider(CHAT_PROVIDER) if CHAT_PROVIDER in ("env", "gemini", "mistral", "ollama",
+                                                                          "lmstudio") else (None, None, None)
+    return {"llm_available": chat_llm() is not None, "provider": CHAT_PROVIDER, "model": model if key else None}
+
+
+@api.delete("/chat")
+def chat_reset(request: Request) -> dict:
+    CHATS.pop(_token(request) or "", None)
+    return {"ok": True}
+
+
+@api.post("/chat")
+async def chat(req: ChatRequest, request: Request) -> dict:
+    """One copilot turn. Chips / buttons send a structured ``action`` (no LLM needed); free text goes through the
+    shared AgentOrchestrator, or through the offline intent router when no LLM is configured."""
+    from agent.orchestrator import AgentOrchestrator, mask_user_text, privacy_guard
+    from ui.copilot_backend import WorkspaceBackend, describe, route_text
+    if req.folder_id:
+        STORE.folder_dir(req.folder_id)               # 404 for unknown folders
+    token = _token(request) or ""
+    history = CHATS.setdefault(token, [])
+    backend = WorkspaceBackend(req.folder_id, req.current_doc_id)
+    action = dict(req.action) if req.action else None
+    if action and req.selection and action.get("type") in ("explain", "whitelist") and "x" not in action:
+        action.update(x=req.selection.x, y=req.selection.y, page=req.selection.page)
+    llm = None if action else chat_llm()
+    if not action and llm is None:
+        action = route_text(req.message)
+        if action and action["type"] == "explain" and req.selection:
+            action.update(x=req.selection.x, y=req.selection.y, page=req.selection.page)
+        if action is None:
+            reply = ("No language model is configured (set LLM_* in .env, or start Ollama), so I can only run "
+                     "direct actions: **rotate** a page, **explain** redactions, **replace PII with synthetic "
+                     "data**, **export** documents, or teach rules like *\"always blur codes starting with "
+                     "RO-INT-\"*. Use the chips above the input box.")
+            history += [{"role": "user", "content": mask_user_text(req.message)}, {"role": "assistant", "content": reply}]
+            del history[:-40]
+            return {"reply": reply, "attachments": [], "ui_actions": [], "mode": "offline"}
+    if action:
+        try:
+            tool, _method, args = backend.run_action(action)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        outcome = await backend.call(tool, args)
+        if privacy_guard(outcome.payload):
+            outcome.payload, outcome.client = {"error": "blocked by the privacy guard", "tool": tool}, {}
+        reply = describe(tool, outcome.payload, outcome.client)
+        said = mask_user_text(req.message) or f"[{action['type']}]"
+        history += [{"role": "user", "content": said}, {"role": "assistant", "content": reply}]
+        del history[:-40]
+        return {"reply": reply, "attachments": outcome.client.get("attachments", []),
+                "ui_actions": outcome.client.get("ui_actions", []), "mode": "action", "tool": tool}
+    if not req.message.strip():
+        raise HTTPException(422, "Empty message")
+    llm_client, model = llm
+    orch = AgentOrchestrator(llm_client, model, backend, provider=CHAT_PROVIDER)
+    context = {"folder_id": req.folder_id, "current_doc_id": req.current_doc_id,
+               "selected_point": req.selection.model_dump() if req.selection else None}
+    try:
+        turn = await orch.chat(history, req.message, context)
+    except Exception as exc:                          # provider down: say so, keep the session usable
+        return {"reply": f"The language model is not reachable ({type(exc).__name__}). Chips still work offline.",
+                "attachments": [], "ui_actions": [], "mode": "error"}
+    CHATS[token] = turn.history[-40:]
+    return {"reply": turn.reply, "attachments": turn.attachments, "ui_actions": turn.ui_actions, "mode": "llm",
+            "tools": turn.tools_called}
 
 
 app.include_router(api)

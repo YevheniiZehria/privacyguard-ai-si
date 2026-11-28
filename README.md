@@ -83,6 +83,11 @@ Example output (no raw text):
 | `verify_redaction` | `result_id` | `result_id, verified, residual_pii_count, status: PASS/FAIL, leak_count, uncovered_count, suggested_blur_strength, suggested_padding_px` |
 | `extract_id_profile` | `doc_id` | `doc_id, is_id_card, is_valid_id, detected_fields[] (field KEYS), field_count, mean_confidence` |
 | `fill_form_from_id` | `id_doc_id, form_doc_id, extra_fields?{phone,email,date,purpose}` | `filled_doc_id, output_path, pdf_path, fields_filled[], unfilled_fields[], page_count` |
+| `rotate_and_rescan_document` | `doc_id, angle=90/-90/180/270/"auto"` | new `doc_id, detection_id, orientation, word_count, avg_confidence, summary, total_boxes` |
+| `teach_redaction_rule` | `instruction, doc_id?` | `status: stored/refused, rule_id, rule_type: allow/deny/threshold, kind, label, match, text, value, message` |
+| `explain_redaction` | `doc_id, x?, y?, page=1` | `matched, boxes[{type, source, rule, confidence, whitelistable, suggested_rule}]` or `by_type[]` (no values) |
+| `enrich_and_fill_document` | `source_doc_id, target_doc_id?, mode=synthetic/fill/fill_redacted` | `output_path, replaced{type: n}, leak_count, verified` / `filled_doc_id, fields_filled[], enriched_fields[]` |
+| `fetch_and_package_documents` | `query="all", entity_id?, version=redacted/original/enriched` | `doc_ids, count, package_id, output_path (.zip), status` |
 
 **Self-correction:** when `verify_redaction` returns `FAIL`, the agent reads `leak_count` (a known value is still
 readable → blur too weak) and `uncovered_count` (PII-like text outside the boxes → padding too small) and re-runs
@@ -139,6 +144,26 @@ in the web UI (`[ LEARNED RULES (N) ]`) or via `GET/DELETE /api/learned-rules`.
 **Safety net:** an identity document (passport / ID cues or a detected face) where almost no text PII was found is
 reported by `verify_redaction` as `FAIL` with `low_coverage: true` (`[ REVIEW ]` in the web UI) instead of a
 misleading PASS.
+
+**Orientation:** documents uploaded sideways or upside-down are fixed automatically: when the first OCR pass
+reads badly (mean confidence < 80 or < 15 words), Tesseract OSD proposes a quarter-turn and the page is re-read;
+the better reading wins. JPEG EXIF orientation is applied on load. Rotation is lossless (`cv2.rotate`) and
+non-destructive in the web UI (a cumulative angle in `metadata.json`; the upload is never rewritten).
+
+**Policy rules taught in words (`teach_redaction_rule`):** a local deterministic RO/EN grammar turns feedback into
+one validated rule in the `policy` section of `learned_rules.json` — *allow* (`"stop blurring invoice series
+numbers"` → label `invoice series no`; `"stop blurring dates"`), *deny* (`"always blur codes starting with
+RO-INT-"` → prefix pattern, applied as `CUSTOM` entities) and *threshold* (`"face threshold 0.85"`, 0.3–0.9).
+CNP, IBAN, MRZ, e-mail, phone, birth dates, ID-document numbers, names, addresses and faces can **never** be
+allow-listed (refused at parse time, filtered on load, and skipped again when the rule is applied). Every box keeps
+a value-free provenance record (type, detector, rule, confidence) in the plan file, so `explain_redaction` can say
+why a region is blurred.
+
+**Smart masking (synthetic data):** `enrich_and_fill_document(mode="synthetic")` erases every detected value with
+the local background colour and typesets a consistent fake value of the same type and shape in the original ink
+colour — Faker `ro_RO` names, CNPs with a valid control digit and the same sex/century digit, IBANs with a valid
+mod-97 check, dates in the same format, ID series with the same letter/digit pattern. Faces, signatures and
+unreadable label blocks are blurred. The result is re-OCR'd: no original value may be readable (`leak_count`).
 
 **Faces / portraits:** OpenCV **YuNet** (`models/face_detection_yunet_2023mar.onnx`, MIT licence, from
 `opencv/opencv_zoo`) finds faces anywhere on any document, retrying rotated copies (90°/180°, ±20°, ±35°); the
@@ -272,10 +297,27 @@ Folders persist on disk in `workspace_folders/<folder_id>/` (git-ignored; overri
 `original/` (uploads) and `out/` (pipeline output).
 Deleting a folder removes all of it.
 
+6. **`[ COPILOT ]`** — a right-hand chat drawer on top of the same `AgentOrchestrator` the CLI agent uses
+   (`agent/orchestrator.py`; tools over the workspace in `ui/copilot_backend.py`, `POST /api/chat`). Ask in
+   Romanian or English (*"Imaginea e verticală, rotește-o la 90 de grade și re-scanează textul"*, *"Why was this
+   blurred?"*, *"Always blur codes starting with RO-INT-"*, *"Give me all redacted documents for this person"*).
+   Chips run the common actions without a language model (*Rotate 90° & Re-OCR*, *Explain redactions*, *Replace
+   PII with synthetic data*, *Export all linked docs*); with no LLM configured, simple commands still work through
+   a local intent router. Clicking a blurred area in the preview asks about that point and highlights the boxes;
+   whitelistable detections get a one-click *keep visible* rule. Results come back as download cards
+   (`[ DOWNLOAD REDACTED ]`, `[ DOWNLOAD ENRICHED ]`, `[ DOWNLOAD ZIP ]`, `[ AUDIT REPORT ]`). The viewer toolbar
+   also has `⟲ 90°`, `⟳ 90°` and `AUTO-ORIENT` (`POST /api/folders/{f}/documents/{d}/rotate`).
+   Privacy: identifier-shaped text you type (CNP, IBAN, e-mail, phone, ID series) is masked before it reaches the
+   LLM; tool results reaching the LLM pass the same allow-list guard as the CLI; file names and download links go
+   only to the browser. "Linked" documents are found from HMAC hashes keyed by a random git-ignored
+   `workspace_folders/.link_secret` and stored in the plan files — never values. A spoken notice
+   (`agent/tts_notifier.py`) announces longer copilot jobs when `TTS_ENABLED`.
+
 Privacy notes: the server binds to `127.0.0.1` only and every API route except login requires a session. OCR text
 and PII values live only in the in-memory vault and are cleared after each document; nothing about them is written
 to `metadata.json` or sent to the page. Uploaded originals stay on disk until you delete the document or folder.
-The web app always uses the direct pipeline; the LLM agent remains available from the CLI.
+Document processing in the web app always uses the direct pipeline; the language model (if configured) only
+plans copilot actions from ids and counts.
 
 ## Evaluation
 
@@ -301,8 +343,8 @@ larger padding / flag for review). Real-world scans with other layouts will scor
 
 ```
 server/       MCP server, vault, OCR, PII detector, linker, redactor, pipeline, id_extractor, form_filler
-agent/        CLI agent loop + offline TTS
-ui/           web terminal: api.py (FastAPI, login + folders) and static/ (index.html, app.js, styles.css)
+agent/        shared AgentOrchestrator (CLI + web copilot), CLI agent, offline TTS
+ui/           web terminal: api.py (FastAPI, login + folders + copilot chat), copilot_backend.py, static/
 evaluation/   synthetic dataset generator, evaluation suite, results*.md
 synthetic_data/  12 generated documents + ground_truth.json
 tests/        unit tests, pipeline tests, agent-loop test with a scripted fake LLM, MCP smoke client

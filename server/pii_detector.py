@@ -980,11 +980,13 @@ def _face_boxes(image_path: str, page_no: int) -> list[tuple[int, int, int, int,
         if img is None:
             return []
         H, W = img.shape[:2]
-        found = [(x, y, w, h) for x, y, w, h, _ in _yunet(img, config.FACE_SCORE_THRESHOLD)]
+        from server.policy_engine import face_threshold
+        thr = face_threshold(config.FACE_SCORE_THRESHOLD)       # taught in words ("face threshold 0.8")
+        found = [(x, y, w, h) for x, y, w, h, _ in _yunet(img, thr)]
         if not found:
             for angle in (90, -90, 180, 20, -20, 35, -35):
                 rot, inv, np = _rotate_bound(img, angle)
-                hits = _yunet(rot, config.FACE_SCORE_THRESHOLD)
+                hits = _yunet(rot, thr)
                 for x, y, w, h, _ in hits:
                     corners = np.array([[x, y, 1], [x + w, y, 1], [x, y + h, 1], [x + w, y + h, 1]]).T
                     pts = inv @ corners

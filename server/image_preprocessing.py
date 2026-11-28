@@ -56,10 +56,70 @@ def rotate(image: np.ndarray, angle: float) -> np.ndarray:
 def load_bgr(path: str) -> np.ndarray:
     # np.fromfile + imdecode handles Windows paths with spaces / diacritics
     data = np.fromfile(path, dtype=np.uint8)
-    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    img = cv2.imdecode(data, cv2.IMREAD_COLOR)        # applies the EXIF Orientation tag (phone photos)
+    if img is None:
+        img = _load_pil(path)
     if img is None:
         raise FileNotFoundError(f"Cannot read image: {path}")
     return img
+
+
+def _load_pil(path: str) -> np.ndarray | None:
+    """Fallback decoder (formats OpenCV cannot read) with explicit EXIF transpose."""
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            return cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)
+    except Exception:
+        return None
+
+
+def normalize_angle(angle: int | float) -> int:
+    """Any multiple of 90 (clockwise positive, negatives allowed) -> 0 | 90 | 180 | 270."""
+    a = int(round(float(angle)))
+    if a % 90:
+        raise ValueError("rotation angle must be a multiple of 90 degrees")
+    return a % 360
+
+
+_QUARTER = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+
+
+def rotate_quarter(bgr: np.ndarray, angle: int) -> np.ndarray:
+    """Lossless quarter-turn rotation (clockwise positive): no interpolation, no cropping."""
+    a = normalize_angle(angle)
+    return bgr if a == 0 else cv2.rotate(bgr, _QUARTER[a])
+
+
+def rotate_image(image_path: str, angle: int) -> np.ndarray:
+    """Load an image (EXIF orientation applied) and rotate it by 90 / -90 / 180 / 270 degrees clockwise."""
+    return rotate_quarter(load_bgr(image_path), angle)
+
+
+def osd_angle(bgr: np.ndarray) -> tuple[int, float]:
+    """Tesseract OSD: (clockwise rotation that makes the text upright, confidence). (0, 0.0) when unsure."""
+    import re
+
+    import pytesseract
+
+    from server import config
+    if config.TESSERACT_CMD:
+        pytesseract.pytesseract.tesseract_cmd = config.TESSERACT_CMD
+    h, w = bgr.shape[:2]
+    if min(h, w) < 120:
+        return 0, 0.0
+    scale = 1600.0 / max(h, w) if max(h, w) > 1600 else (1000.0 / max(h, w) if max(h, w) < 1000 else 1.0)
+    img = cv2.resize(bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+    try:
+        out = pytesseract.image_to_osd(img, config="--psm 0")
+    except Exception:                          # too little text / osd traineddata missing
+        return 0, 0.0
+    rot = re.search(r"Rotate:\s*(\d+)", out)
+    conf = re.search(r"Orientation confidence:\s*([\d.]+)", out)
+    if not rot:
+        return 0, 0.0
+    return normalize_angle(int(rot.group(1))), float(conf.group(1)) if conf else 0.0
 
 
 def save_png(path: str, image: np.ndarray) -> None:
