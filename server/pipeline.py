@@ -13,7 +13,7 @@ from server import config
 from server.entity_linker import EntityLinker, entity_hashes
 from server import policy_engine as policy
 from server.ocr_engine import ocr_file, ocr_image
-from server.image_preprocessing import load_bgr
+from server.image_preprocessing import load_bgr, normalize_angle, rotate_source_file
 from server.pii_detector import (PIIDetector, build_lines, entity_boxes, extend_into_unread, portrait_boxes,
                                  strip_diacritics, summarize, unread_value_boxes)
 from server.form_filler import EXTRA_KEYS, fill_document
@@ -65,6 +65,41 @@ class PrivacyPipeline:
         return {"doc_id": doc_id, "word_count": len(res.words), "avg_confidence": res.avg_confidence,
                 "image_dimensions": [first.width, first.height], "page_count": len(res.pages),
                 "orientation": res.orientation, "status": "indexed"}
+
+    def discard_document(self, doc_id: str) -> None:
+        """Drop a document's vault records and its work images (stale OCR / detection coordinates)."""
+        self.vault.drop_document(doc_id)
+        for p in (self.output_dir / "work").glob(f"{doc_id}_*"):
+            p.unlink(missing_ok=True)
+
+    def orient_source(self, file_path: str, angle: int | str, rotated_path: str | Path) -> dict:
+        """Source-first rotation. The clean, unredacted source is rotated ON DISK before anything else runs, so
+        OCR, PII + face detection and the blur are all computed from scratch in the new frame (never a rotated
+        redaction). ``angle`` is a clockwise quarter-turn relative to ``file_path``, or "auto" (OSD probe).
+
+        Returns {"source_path": file to scan, "rotation": applied angle, "ocr": ready OCR result | None}. "ocr" is
+        set only when the auto probe found the page already upright (its result is reused, no second pass)."""
+        if angle == "auto":
+            probe = self.ocr_document(file_path, auto_orient=True)
+            a = int(probe.get("orientation") or 0)
+            if not a:
+                return {"source_path": file_path, "rotation": 0, "ocr": probe}
+            self.discard_document(probe["doc_id"])          # probe coordinates belong to the unrotated frame
+        else:
+            a = normalize_angle(angle)
+            if not a:
+                return {"source_path": file_path, "rotation": 0, "ocr": None}
+        out = rotate_source_file(_resolve(file_path), str(rotated_path), a)
+        return {"source_path": out, "rotation": a, "ocr": None}
+
+    def rotate_and_rescan(self, file_path: str, angle: int | str, rotated_path: str | Path,
+                          use_local_slm: bool = False) -> dict:
+        """orient_source + a fresh OCR -> PII / face detection pass on the rotated clean source."""
+        src = self.orient_source(file_path, angle, rotated_path)
+        ocr = src["ocr"] or self.ocr_document(src["source_path"], rotation=0, auto_orient=False)
+        det = self.detect_pii(ocr["doc_id"], use_local_slm=use_local_slm)
+        return {**ocr, "orientation": src["rotation"], "source_path": src["source_path"],
+                "detection_id": det["detection_id"], "summary": det["summary"], "total_boxes": det["total_boxes"]}
 
     # 2 ----------------------------------------------------------------------
     def detect_pii(self, doc_id: str, use_local_slm: bool = False) -> dict:

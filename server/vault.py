@@ -144,6 +144,14 @@ class Vault:
                 raise KeyError(f"Unknown doc_id '{doc_id}'. Call ocr_document first.")
             return self._docs[doc_id]
 
+    def drop_document(self, doc_id: str) -> None:
+        """Forget a document and everything derived from it (stale OCR / detection coordinates)."""
+        with self._lock:
+            self._docs.pop(doc_id, None)
+            self._profiles.pop(doc_id, None)
+            for k in [k for k, d in self._detections.items() if d.doc_id == doc_id]:
+                self._detections.pop(k, None)
+
     def list_doc_ids(self) -> list[str]:
         with self._lock:
             return list(self._docs)

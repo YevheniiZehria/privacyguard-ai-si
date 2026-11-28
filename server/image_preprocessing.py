@@ -97,6 +97,28 @@ def rotate_image(image_path: str, angle: int) -> np.ndarray:
     return rotate_quarter(load_bgr(image_path), angle)
 
 
+def rotate_source_file(src: str, dst: str, angle: int) -> str:
+    """Write a physically rotated copy of the clean (unredacted) source: lossless quarter-turn, clockwise positive.
+    Images become PNG (EXIF orientation baked in, no JPEG re-compression); PDFs keep their vector content and
+    get the page /Rotate updated. Returns ``dst`` (its suffix is forced to .png / .pdf)."""
+    from pathlib import Path
+    a = normalize_angle(angle)
+    is_pdf = Path(src).suffix.lower() == ".pdf"
+    out = Path(dst).with_suffix(".pdf" if is_pdf else ".png")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.stem + ".tmp" + out.suffix)
+    if is_pdf:
+        import pymupdf
+        with pymupdf.open(src) as doc:
+            for page in doc:
+                page.set_rotation((page.rotation + a) % 360)
+            doc.save(str(tmp))
+    else:
+        save_png(str(tmp), rotate_image(src, a))
+    tmp.replace(out)                                  # atomic: a reader never sees a half-written source
+    return str(out)
+
+
 def osd_angle(bgr: np.ndarray) -> tuple[int, float]:
     """Tesseract OSD: (clockwise rotation that makes the text upright, confidence). (0, 0.0) when unsure."""
     import re

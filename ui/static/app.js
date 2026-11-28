@@ -329,11 +329,15 @@ function syncPreviewDoc() {
   p.doc = d;
   paintDocCalib();
   if (!hasResult(d)) return;
-  if (isFilled(d) || isEnriched(d) || p.rerender) { p.rerender = false; p.pages = d.page_count || 1; renderPreview(); return; }
+  if (isFilled(d) || isEnriched(d) || p.rerender) {
+    p.rerender = false; p.pages = d.page_count || 1;
+    if (p.restoreMode) { p.mode = p.restoreMode; p.restoreMode = null; }   // back to the view used before rotating
+    renderPreview(); return;
+  }
   $('#manualBtn').classList.remove('hidden');
   $('#manualUndo').classList.toggle('hidden', !(d.manual_boxes && d.manual_boxes.length));
   if ($('#imgBlurred').classList.contains('hidden') || !p.tf) renderPreview();
-  else $('#imgBlurred').src = `${docUrl(d)}/image/blurred?page=${p.page}&v=${d.processed || Date.now()}`;
+  else $('#imgBlurred').src = `${docUrl(d)}/image/blurred?page=${p.page}&v=${Date.now()}`;
   if (p.awaiting) {
     p.awaiting = false;
     const review = d.status === 'REVIEW';
@@ -486,7 +490,7 @@ function renderPreview() {
   $('#previewBody').className = `modal-body mode-${p.mode}`;
   $('#pager').classList.toggle('hidden', p.pages < 2);
   $('#pageLabel').textContent = `${p.page}/${p.pages}`;
-  const v = p.doc.processed || p.doc.created;
+  const v = Date.now();                             // cache-bust: a rotation / rescan rewrites the same URLs
   p.tf = null; p.size = null;                       // new page -> fit again once it has loaded
   for (const [id, kind] of [['#imgOriginal', 'original'], ['#imgBlurred', filled ? 'filled' : 'blurred']]) {
     const img = $(id);
@@ -650,6 +654,10 @@ async function rotateDoc(angle) {
   try {
     const r = await api(`${docUrl(p.doc)}/rotate`, { method: 'POST', json: { angle, reprocess: true } });
     p.doc = r; p.rerender = true; CP.hl = null; cpSetSel(null);
+    if (p.mode !== 'original') p.restoreMode = p.restoreMode || p.mode;
+    p.mode = 'original'; p.page = 1;
+    renderPreview();          // the clean source is already rotated on disk: show it now (?v= cache-bust);
+                              // the freshly blurred pages replace it when the re-scan finishes
     toast(`${angle === 'auto' ? 'auto-orienting' : `rotating ${angle > 0 ? 'right' : 'left'} 90°`} — re-scanning${r.manual_boxes_cleared ? ` (${r.manual_boxes_cleared} manual box(es) cleared)` : ''}`);
     stopPolling(); refreshFolder();
   } catch (e) { toast(e.message, true); }

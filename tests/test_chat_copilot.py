@@ -6,6 +6,7 @@ import json
 import re
 import time
 import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -286,25 +287,75 @@ def _upload(c, fid, files: dict[str, Image.Image]) -> list[dict]:
     return r.json()["added"]
 
 
-def test_rotate_endpoint_is_non_destructive(client):
+def test_rotate_endpoint_rotates_clean_source_first(client):
     fid = client.post("/api/folders", json={"name": "rot"}).json()["folder_id"]
     doc = _upload(client, fid, {"cerere.png": _page(_person_lines("Ionescu Maria Elena", CNP_A))})[0]
     _wait_idle(client, fid)
     base = f"/api/folders/{fid}/documents/{doc['doc_id']}"
     assert client.post(f"{base}/manual-redact", json={"page": 1, "x": 10, "y": 10, "w": 30, "h": 30}).status_code == 200
-    stored = ui_api.STORE.original_path(fid, ui_api._doc(fid, doc["doc_id"])).read_bytes()
+    meta = ui_api._doc(fid, doc["doc_id"])
+    upload = ui_api.STORE.upload_path(fid, meta)
+    stored = upload.read_bytes()
+    old_pdoc = meta["pipeline_doc_id"]
+    up_w, up_h = Image.open(upload).size
+    assert up_w > up_h                                                            # landscape upload
     r = client.post(f"{base}/rotate", json={"angle": 90}).json()
     assert r["rotation"] == 90 and r["manual_boxes_cleared"] == 1 and r["status"] == "QUEUED"
     assert {"type": "refresh_canvas", "doc_id": doc["doc_id"]} in r["ui_actions"]
+    assert "active" not in r and "stored" not in r                                # file names stay server-side
+    # the clean source is rotated on disk BEFORE the re-scan runs, and the old frame's cache is gone
+    active = ui_api.STORE.original_path(fid, ui_api._doc(fid, doc["doc_id"]))
+    assert active != upload and active.is_file()
+    assert np.array_equal(np.asarray(Image.open(active).convert("RGB")),
+                          np.rot90(np.asarray(Image.open(upload).convert("RGB")), k=-1))   # lossless, clockwise
+    assert not list((ui_api.STORE.root / fid / "out" / "work").glob(f"{old_pdoc}_*"))
     docs = _wait_idle(client, fid)
-    assert docs[0]["rotation"] == 90 and not docs[0].get("manual_boxes")
+    assert docs[0]["rotation"] == 90 and not docs[0].get("manual_boxes") and docs[0]["status"] == "BLURRED"
     w, h = Image.open(io.BytesIO(client.get(f"{base}/image/original").content)).size
-    assert h > w                                                                  # pages now portrait
-    assert ui_api.STORE.original_path(fid, ui_api._doc(fid, doc["doc_id"])).read_bytes() == stored   # untouched
+    bw, bh = Image.open(io.BytesIO(client.get(f"{base}/image/blurred").content)).size
+    assert h > w and bh > bw                                                      # scanned + blurred portrait
+    dl = client.get(f"{base}/original")
+    assert Image.open(io.BytesIO(dl.content)).size == (up_h, up_w)               # download = rotated clean file
+    assert upload.read_bytes() == stored                                          # upload kept for re-rotation
     r = client.post(f"/api/documents/{doc['doc_id']}/rotate", json={"angle": -90}).json()   # alias, cumulative
     assert r["rotation"] == 0
+    assert ui_api.STORE.original_path(fid, ui_api._doc(fid, doc["doc_id"])) == upload
+    assert not list((ui_api.STORE.root / fid / "original").glob(f"{doc['doc_id']}_active.*"))
     assert _wait_idle(client, fid)[0]["status"] == "BLURRED"
     assert client.post(f"{base}/rotate", json={"angle": 45}).status_code == 422
+
+
+def test_pipeline_rotate_and_rescan_source_first(tmp_path, rules_path):
+    from server.image_preprocessing import rotate_source_file
+    upright = _page(_person_lines("Ionescu Maria Elena", CNP_A))
+    sideways = upright.rotate(90, expand=True)                                    # counter-clockwise on upload
+    src = tmp_path / "scan.jpg"
+    sideways.save(src, quality=95)
+    pipe = PrivacyPipeline(output_dir=tmp_path / "out")
+    res = pipe.rotate_and_rescan(str(src), 90, tmp_path / "rotated")
+    assert res["orientation"] == 90 and res["source_path"].endswith(".png")
+    assert Image.open(res["source_path"]).size == upright.size                    # rotated file on disk
+    assert Path(pipe.vault.get_document(res["doc_id"]).source_path) == Path(res["source_path"])
+    assert "CNP" in res["summary"]
+    red = pipe.redact_image(res["doc_id"], res["detection_id"])
+    assert pipe.verify_redaction(red["result_id"])["verified"]
+    # PDFs keep their content: only the page /Rotate changes
+    import pymupdf
+    pdf = tmp_path / "doc.pdf"
+    with pymupdf.open() as d:
+        d.new_page(width=600, height=400)
+        d.save(str(pdf))
+    out = rotate_source_file(str(pdf), str(tmp_path / "doc_rot"), -90)
+    with pymupdf.open(out) as d:
+        assert d[0].rotation == 270 and (round(d[0].rect.width), round(d[0].rect.height)) == (400, 600)
+
+
+def test_chat_input_text_is_high_contrast():
+    css = (Path(__file__).resolve().parents[1] / "ui" / "static" / "styles.css").read_text(encoding="utf-8")
+    assert re.search(r"button, input, textarea[^{]*\{[^}]*color: inherit", css)    # no browser-default black
+    rule = re.search(r"#cpInput, \.chat-input[^{]*\{([^}]*)\}", css).group(1)
+    assert "color: var(--chat-fg)" in rule and "caret-color" in rule
+    assert "--chat-fg: #e6edf3" in css and re.search(r"#cpInput::placeholder[^{]*\{[^}]*#7d8590[^}]*opacity: 1", css)
 
 
 def test_offline_chat_rotates_explains_and_teaches(client):

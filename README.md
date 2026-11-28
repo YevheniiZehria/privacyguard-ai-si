@@ -147,8 +147,12 @@ misleading PASS.
 
 **Orientation:** documents uploaded sideways or upside-down are fixed automatically: when the first OCR pass
 reads badly (mean confidence < 80 or < 15 words), Tesseract OSD proposes a quarter-turn and the page is re-read;
-the better reading wins. JPEG EXIF orientation is applied on load. Rotation is lossless (`cv2.rotate`) and
-non-destructive in the web UI (a cumulative angle in `metadata.json`; the upload is never rewritten).
+the better reading wins. JPEG EXIF orientation is applied on load. Rotation is **source-first** and lossless
+(`cv2.rotate`; PDFs only get their page `/Rotate` changed): the clean, unredacted source is rotated on disk
+*before* anything else, the old frame's cached OCR / detection output is deleted, and the full pipeline (OCR → PII
++ face detection → blur → verification) runs again from scratch on the rotated file, so a redacted image is never
+rotated. In the web UI the rotated file becomes the document's active source (also what *original* downloads
+return); the upload itself is kept, so turns add up as one cumulative angle without repeated re-encoding.
 
 **Policy rules taught in words (`teach_redaction_rule`):** a local deterministic RO/EN grammar turns feedback into
 one validated rule in the `policy` section of `learned_rules.json` — *allow* (`"stop blurring invoice series

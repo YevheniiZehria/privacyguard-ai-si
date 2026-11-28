@@ -145,8 +145,22 @@ class Store:
             raise HTTPException(404, "Unknown folder")
         return d
 
-    def original_path(self, folder_id: str, doc: dict) -> Path:
+    def upload_path(self, folder_id: str, doc: dict) -> Path:
+        """The file exactly as uploaded (kept so rotations are always computed from pristine pixels)."""
         return self.root / folder_id / "original" / doc["stored"]
+
+    def active_target(self, folder_id: str, doc: dict) -> Path:
+        """Where the physically rotated clean source is written (suffix set by rotate_source_file)."""
+        return self.root / folder_id / "original" / f"{doc['doc_id']}_active"
+
+    def original_path(self, folder_id: str, doc: dict) -> Path:
+        """The ACTIVE clean (unredacted) source: the rotated copy once the document was rotated, else the upload."""
+        act = doc.get("active")
+        if act and int(doc.get("rotation") or 0):
+            p = self.root / folder_id / "original" / act
+            if p.is_file():
+                return p
+        return self.upload_path(folder_id, doc)
 
     def page_paths(self, folder_id: str, doc: dict, kind: Literal["original", "blurred", "filled"]) -> list[Path]:
         pdoc, n = doc.get("pipeline_doc_id"), doc.get("page_count") or 0
@@ -265,7 +279,8 @@ def folder_summary(meta: dict) -> dict:
 
 def public_doc(doc: dict) -> dict:
     return {k: v for k, v in doc.items()
-            if k not in ("stored", "pipeline_doc_id", "pending_job", "form_pipeline_doc_id")}
+            if k not in ("stored", "active", "active_rotation", "pipeline_doc_id", "pending_job",
+                         "form_pipeline_doc_id")}
 
 
 STORE = Store(Path(os.getenv("UI_WORKSPACE", "").strip() or ROOT / "workspace_folders"))
@@ -309,10 +324,17 @@ def process_document(folder_id: str, doc_id: str, pipe) -> None:
             det_id = pipe.import_plan(pdoc, pages, plan, extra_boxes=_manual_rects(doc))
             page_count = len(pages)
         else:
-            ocr = pipe.ocr_document(str(store.original_path(folder_id, doc)), rotation=int(doc.get("rotation") or 0),
-                                    auto_orient=doc.get("rotation_mode") != "manual")
+            # source-first: OCR / detection / blur always run on the (physically rotated) clean source
+            src, auto = active_source(folder_id, doc)
+            if auto:                               # unrotated upload: OSD probe; a sideways page is rotated on
+                o = pipe.orient_source(str(src), "auto", store.active_target(folder_id, doc))   # disk first
+                if o["rotation"]:
+                    store.update_doc(folder_id, doc_id, rotation=o["rotation"], active=Path(o["source_path"]).name,
+                                     active_rotation=o["rotation"])
+                ocr = o["ocr"] or pipe.ocr_document(o["source_path"], rotation=0, auto_orient=False)
+            else:
+                ocr = pipe.ocr_document(str(src), rotation=0, auto_orient=False)
             pdoc, page_count = ocr["doc_id"], ocr["page_count"]
-            store.update_doc(folder_id, doc_id, rotation=int(ocr.get("orientation") or 0))
             det_id = pipe.detect_pii(pdoc, use_local_slm=bool(cal.get("deep_scan")) and slm_available())["detection_id"]
             plan_path(folder_id, pdoc).write_text(json.dumps(pipe.export_plan(det_id)), encoding="utf-8")
             pipe.vault.get_detection(det_id).boxes += _manual_rects(doc)   # user's boxes survive a rescan
@@ -331,8 +353,40 @@ def process_document(folder_id: str, doc_id: str, pipe) -> None:
             shutil.rmtree(store.root / folder_id, ignore_errors=True)   # folder deleted mid-scan
 
 
-def _rot(src: dict) -> dict:
-    return {"rotation": int(src.get("rotation") or 0), "auto_orient": src.get("rotation_mode") != "manual"}
+def _drop_active(folder_id: str, doc: dict) -> None:
+    for p in (STORE.root / folder_id / "original").glob(f"{doc['doc_id']}_active.*"):
+        p.unlink(missing_ok=True)
+
+
+def write_active(folder_id: str, doc: dict, rotation: int) -> dict:
+    """Rotate the clean upload on disk (lossless). Returns the metadata fields describing the active source."""
+    from server.image_preprocessing import rotate_source_file
+    _drop_active(folder_id, doc)
+    if not rotation:
+        return {"active": None, "active_rotation": None}
+    path = Path(rotate_source_file(str(STORE.upload_path(folder_id, doc)), str(STORE.active_target(folder_id, doc)),
+                                   rotation))
+    return {"active": path.name, "active_rotation": rotation}
+
+
+def active_source(folder_id: str, doc: dict) -> tuple[Path, bool]:
+    """(clean source file to scan, auto_orient). A rotated document scans its physically rotated copy (rebuilt
+    when missing / stale); an unrotated one scans the upload, with OSD auto-orientation unless set manually."""
+    rot = int(doc.get("rotation") or 0)
+    if not rot:
+        return STORE.upload_path(folder_id, doc), doc.get("rotation_mode") != "manual"
+    path = STORE.original_path(folder_id, doc)
+    if doc.get("active_rotation") != rot or path == STORE.upload_path(folder_id, doc):
+        fields = write_active(folder_id, doc, rot)
+        STORE.update_doc(folder_id, doc["doc_id"], **fields)
+        doc.update(fields)
+        path = STORE.original_path(folder_id, doc)
+    return path, False
+
+
+def _scan_source(pipe, folder_id: str, src: dict) -> dict:
+    path, auto = active_source(folder_id, src)
+    return pipe.ocr_document(str(path), rotation=0, auto_orient=auto)
 
 
 def run_synthetic(folder_id: str, meta: dict, doc: dict, pipe) -> None:
@@ -345,7 +399,7 @@ def run_synthetic(folder_id: str, meta: dict, doc: dict, pipe) -> None:
         src = next((d for d in meta["documents"] if d["doc_id"] == (doc.get("source_ids") or [None])[0]), None)
         if not src or not src.get("stored"):
             raise ValueError("the source document was deleted")
-        ocr = pipe.ocr_document(str(store.original_path(folder_id, src)), **_rot(src))
+        ocr = _scan_source(pipe, folder_id, src)
         det = pipe.detect_pii(ocr["doc_id"], use_local_slm=bool(doc_calibration(meta, src).get("deep_scan"))
                               and slm_available())
         out = pipe.synthetic_mask(ocr["doc_id"], det["detection_id"],
@@ -378,12 +432,12 @@ def run_autofill(folder_id: str, meta: dict, doc: dict, pipe) -> None:
         id_src, form_src = (by_id.get(x) for x in (doc.get("source_ids") or [None, None]))
         if not id_src or not form_src:
             raise ValueError("the ID card or the form was deleted")
-        id_pdoc = pipe.ocr_document(str(store.original_path(folder_id, id_src)), **_rot(id_src))["doc_id"]
+        id_pdoc = _scan_source(pipe, folder_id, id_src)["doc_id"]
         prof = pipe.extract_id_profile(id_pdoc)
         if not prof["field_count"]:
             raise ValueError("no ID card fields recognised in the selected source document")
         enriched = pipe.enrich_profile(id_pdoc)["enriched_fields"]   # derived from a valid CNP, field names only
-        form = pipe.ocr_document(str(store.original_path(folder_id, form_src)), **_rot(form_src))
+        form = _scan_source(pipe, folder_id, form_src)
         res = pipe.fill_form_from_id(id_pdoc, form["doc_id"], extras)
         for f in work.glob(f"{form['doc_id']}_src_*"):    # keep only the deskewed blank pages (preview)
             f.unlink(missing_ok=True)
@@ -639,7 +693,8 @@ def delete_document(folder_id: str, doc_id: str) -> dict:
         STORE.save(meta)
         _remove_outputs(folder_id, doc)
         if doc.get("stored"):                      # a filled form has no upload of its own
-            STORE.original_path(folder_id, doc).unlink(missing_ok=True)
+            STORE.upload_path(folder_id, doc).unlink(missing_ok=True)
+            _drop_active(folder_id, doc)
     return {"ok": True}
 
 
@@ -1003,9 +1058,11 @@ class RotateRequest(BaseModel):
 
 
 def queue_rotation(folder_id: str, doc_id: str, angle: int | str, reprocess: bool = True) -> dict:
-    """Non-destructive rotation: the upload stays untouched; a cumulative quarter-turn (or auto-orientation) is
-    stored in metadata.json and applied when the page is loaded for OCR / redaction. Manual boxes belong to the
-    old frame and are dropped."""
+    """Source-first rotation: the CLEAN, unredacted source is rotated on disk right away (a lossless copy of the
+    upload by the cumulative quarter-turn; the upload itself is kept so turns never compound re-encoding), all
+    cached OCR / detection output of the old frame is deleted, and a full scan (OCR -> PII + face detection ->
+    blur -> verification) is queued on the rotated source. "auto" resets to the upload and lets the worker's OSD
+    probe pick the angle (and rotate on disk) before scanning. Manual boxes belong to the old frame: dropped."""
     with STORE.lock:
         doc = _doc(folder_id, doc_id)
         if doc["status"] in ACTIVE:
@@ -1016,6 +1073,10 @@ def queue_rotation(folder_id: str, doc_id: str, angle: int | str, reprocess: boo
             fields = {"rotation": 0, "rotation_mode": "auto"}
         else:
             fields = {"rotation": (int(doc.get("rotation") or 0) + int(angle)) % 360, "rotation_mode": "manual"}
+        try:
+            fields.update(write_active(folder_id, doc, fields["rotation"]))
+        except Exception as exc:                   # unreadable source: nothing changed
+            raise HTTPException(422, f"Cannot rotate this file: {type(exc).__name__}") from None
         cleared = len(doc.get("manual_boxes") or [])
         fields["manual_boxes"] = []
         if not reprocess or doc["status"] == SOURCE:   # stored auto-fill inputs are rotated, not scanned
@@ -1136,7 +1197,7 @@ def export_version(folder_id: str, doc: dict, version: str) -> tuple[str, Path, 
         if not doc.get("stored"):
             return None
         src = STORE.original_path(folder_id, doc)
-        return (doc["name"], src, doc["doc_id"]) if src.is_file() else None
+        return (original_name(doc, src), src, doc["doc_id"]) if src.is_file() else None
     ok = doc["status"] in FINISHED if version == "redacted" else doc["status"] in (FILLED, ENRICHED)
     if not ok:
         return None
@@ -1197,7 +1258,13 @@ def download_original(folder_id: str, doc_id: str) -> FileResponse:
     src = STORE.original_path(folder_id, doc) if doc.get("stored") else None
     if not src or not src.is_file():
         raise HTTPException(404, "Original not available")
-    return FileResponse(src, filename=doc["name"], headers={"Cache-Control": "no-store"})
+    return FileResponse(src, filename=original_name(doc, src), headers={"Cache-Control": "no-store"})
+
+
+def original_name(doc: dict, src: Path) -> str:
+    """Download name of the clean source (a rotated image is served as PNG)."""
+    name = Path(doc["name"])
+    return name.name if name.suffix.lower() == src.suffix.lower() else f"{name.stem}{src.suffix}"
 
 
 @api.get("/folders/{folder_id}/packages/{pkg}")

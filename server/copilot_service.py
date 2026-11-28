@@ -75,13 +75,14 @@ class VaultCopilot:
         return self.p.vault.get_detection(det_id)
 
     def rotate_and_rescan(self, doc_id: str, angle) -> dict:
+        """Source-first: the clean source is rotated into a new file (the user's file is never overwritten), then
+        OCR + detection run from scratch on it. Rotating the returned doc again is cumulative."""
         doc = self.p.vault.get_document(doc_id)
-        a = parse_angle(angle)
-        ocr = self.p.ocr_document(doc.source_path, rotation=0 if a == "auto" else a, auto_orient=True)
-        det = self.p.detect_pii(ocr["doc_id"])
-        return {"doc_id": ocr["doc_id"], "detection_id": det["detection_id"], "orientation": ocr["orientation"],
-                "word_count": ocr["word_count"], "avg_confidence": ocr["avg_confidence"],
-                "summary": det["summary"], "total_boxes": det["total_boxes"], "status": "indexed"}
+        dst = self.p.output_dir / "work" / f"rotated_{secrets.token_hex(4)}"
+        res = self.p.rotate_and_rescan(doc.source_path, parse_angle(angle), dst)
+        return {"doc_id": res["doc_id"], "detection_id": res["detection_id"], "orientation": res["orientation"],
+                "word_count": res["word_count"], "avg_confidence": res["avg_confidence"],
+                "summary": res["summary"], "total_boxes": res["total_boxes"], "status": "indexed"}
 
     def explain(self, doc_id: str, x: float | None = None, y: float | None = None, page: int = 1) -> dict:
         det = self._latest_detection(doc_id)
